@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="description" content="מיני-מיינקראפט עברי — משחק קוביות תלת-ממדי רגוע ומלוטש למסך מגע של אייפד מיני, עם חציבה, בנייה, שולחן יצירה ותנור." />
+  <meta name="theme-color" content="#6cb6ea" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="מיני-מיינקראפט" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+  <title>מיני-מיינקראפט עברי</title>
+</head>
+<body>
+  <div id="app">
+    <div id="scene" aria-label="עולם משחק תלת-ממדי"></div>
+
+    <div id="fallback">טוען את העולם התלת-ממדי… אם ההודעה נשארת, יש לאפשר סקריפטים ותמיכה בגרפיקה ולרענן את הדף.</div>
+    <noscript>
+      <div class="noscript-box">כדי לשחק במיני-מיינקראפט עברי יש לאפשר הרצת סקריפטים בדפדפן ולרענן את הדף.</div>
+    </noscript>
+
+    <div id="ui">
+      <div id="float-layer" aria-hidden="true"></div>
+
+      <div class="top-left">
+        <button id="btn-mute" class="icon-pill" type="button" aria-label="השתקת שמע"></button>
+        <button id="btn-new-world" class="icon-pill" type="button" aria-label="עולם חדש" title="עולם חדש"></button>
+      </div>
+
+      <button id="peel-badge" type="button" hidden>שכבה −1 · הצג הכל</button>
+
+      <div id="toast" role="status" aria-live="polite"></div>
+
+      <!-- שולחן יצירה 3×3 -->
+      <div id="craft-modal" class="modal-wrap" hidden>
+        <div class="modal-card craft-card" role="dialog" aria-label="שולחן יצירה">
+          <div class="craft-main">
+            <div class="modal-head">
+              <h2>שולחן יצירה</h2>
+              <div class="head-actions">
+                <button id="btn-table-pickup" class="btn-sub" type="button" hidden>פרק שולחן</button>
+                <button id="btn-craft-clear" class="btn-sub" type="button">נקה</button>
+                <button id="btn-craft-close" class="btn-close" type="button" aria-label="סגירה">✕</button>
+              </div>
+            </div>
+
+            <div class="craft-stage">
+              <div id="grid" aria-label="רשת יצירה"></div>
+              <div class="stage-arrow" aria-hidden="true">➜</div>
+              <button id="out" type="button" aria-label="אין תוצר"></button>
+            </div>
+            <div id="out-name" class="stage-name">סדרו חומרים ברשת</div>
+            <div class="stage-hint">בחרו חומר מהתרמיל והקישו על תא ברשת. הקשה על תא מלא מחזירה אותו.</div>
+            <div id="craft-inv" class="modal-inv"></div>
+          </div>
+
+          <aside class="recipe-book" aria-label="ספר מתכונים">
+            <h3>📗 ספר מתכונים</h3>
+            <div id="book-list"></div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- תנור פעיל -->
+      <div id="furnace-modal" class="modal-wrap" hidden>
+        <div class="modal-card furnace-card" role="dialog" aria-label="תנור">
+          <div class="modal-head">
+            <h2>תנור</h2>
+            <div class="head-actions">
+              <button id="btn-furnace-pickup" class="btn-sub" type="button" hidden>פרק תנור</button>
+              <button id="btn-furnace-close" class="btn-close" type="button" aria-label="סגירה">✕</button>
+            </div>
+          </div>
+
+          <div class="furnace-stage">
+            <div class="furnace-inputs">
+              <button id="f-in" class="f-slot" type="button" aria-label="חומר גלם"></button>
+              <div id="f-flame" class="f-flame" aria-hidden="true"></div>
+              <button id="f-fuel" class="f-slot" type="button" aria-label="פחם"></button>
+            </div>
+
+            <div class="f-progress-wrap">
+              <div class="f-track"><div id="f-bar" class="f-fill"></div></div>
+              <div id="f-status" class="f-status">הכניסו עפרת ברזל או חול יחד עם פחם להתכה</div>
+            </div>
+
+            <button id="f-out" class="f-slot f-out" type="button" aria-label="תוצר"></button>
+          </div>
+
+          <div class="quick-row">
+            <button id="f-quick-iron" class="btn-quick" type="button">התכת ברזל</button>
+            <button id="f-quick-glass" class="btn-quick" type="button">התכת זכוכית</button>
+          </div>
+
+          <div class="stage-hint">הקישו על עפרת ברזל, חול או פחם למטה להטענה, או על התוצר לאיסוף.</div>
+          <div id="furnace-inv" class="modal-inv"></div>
+        </div>
+      </div>
+
+      <!-- אישור עולם חדש -->
+      <div id="reset-modal" class="modal-wrap center-modal" hidden>
+        <div class="modal-card reset-card" role="dialog" aria-label="אישור עולם חדש">
+          <h2>ליצור עולם חדש?</h2>
+          <p class="reset-note">הבלוקים והפריטים שנאספו יוחלפו באי התחלתי נקי.</p>
+          <div class="reset-actions">
+            <button id="btn-confirm-reset" class="btn-danger" type="button">עולם חדש</button>
+            <button id="btn-cancel-reset" class="btn-sub" type="button">ביטול</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- מקלדת פעולות תחתונה -->
+      <nav class="bar" id="bar" aria-label="מקלדת פעולות">
+        <div class="keys">
+          <button class="key k-std" id="btn-mine" type="button" data-mode="mine"><span class="ic"></span><span class="tx">חציבה</span></button>
+          <button class="key k-std" id="btn-place" type="button" data-mode="place"><span class="ic"></span><span class="tx">הנחה</span></button>
+          <button class="key k-wide" id="btn-craft" type="button"><span class="ic"></span><span class="tx">שולחן יצירה</span></button>
+          <button class="key k-std" id="btn-furnace" type="button"><span class="ic"></span><span class="tx">תנור</span><span class="ember-dot" aria-hidden="true"></span></button>
+          <button class="key k-wide" id="btn-peel" type="button"><span class="ic"></span><span class="tx">קילוף שכבה</span></button>
+          <button class="key k-std" id="btn-rotl" type="button" aria-label="סיבוב שמאלה"><span class="ic"></span><span class="tx">סיבוב ↺</span></button>
+          <button class="key k-std" id="btn-rotr" type="button" aria-label="סיבוב ימינה"><span class="ic"></span><span class="tx">סיבוב ↻</span></button>
+          <button class="key k-mid" id="btn-reset" type="button"><span class="ic"></span><span class="tx">איפוס מבט</span></button>
+        </div>
+        <div class="hbrow">
+          <span id="sel-label"></span>
+          <div id="hotbar" role="toolbar" aria-label="תרמיל"></div>
+        </div>
+      </nav>
+    </div>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

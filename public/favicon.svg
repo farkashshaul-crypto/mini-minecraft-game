@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5caae6"/>
+      <stop offset="1" stop-color="#bee6fc"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#sky)"/>
+  <polygon points="32,12 52,22 32,32 12,22" fill="#63b33a" stroke="#1e2d1b" stroke-width="2" stroke-linejoin="round"/>
+  <polygon points="12,22 32,32 32,52 12,42" fill="#8b5a33" stroke="#1e2d1b" stroke-width="2" stroke-linejoin="round"/>
+  <polygon points="12,22 32,32 32,39 27,36 22,38 17,33 12,31" fill="#559c30"/>
+  <polygon points="52,22 32,32 32,52 52,42" fill="#6d4425" stroke="#1e2d1b" stroke-width="2" stroke-linejoin="round"/>
+  <polygon points="52,22 32,32 32,39 37,37 42,35 47,33 52,30" fill="#447e25"/>
+</svg>

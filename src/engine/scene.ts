@@ -1,0 +1,256 @@
+import * as THREE from 'three';
+
+export interface CameraGoal {
+  theta: number;
+  phi: number;
+  zoom: number;
+  target: THREE.Vector3;
+}
+
+export const START_POS = new THREE.Vector3(20, 19, 20);
+export const START_TARGET = new THREE.Vector3(0, -0.4, 0);
+const START_OFFSET = START_POS.clone().sub(START_TARGET);
+
+export const CAMERA_RADIUS = START_OFFSET.length();
+export const START_THETA = Math.atan2(START_OFFSET.x, START_OFFSET.z);
+export const START_PHI = Math.acos(START_OFFSET.y / CAMERA_RADIUS);
+export const MIN_POLAR = 0.22;
+export const MAX_POLAR = Math.PI / 2.25;
+export const MIN_ZOOM = 26;
+export const MAX_ZOOM = 110;
+
+export function computeDefaultZoom(width: number, height: number): number {
+  // Blender-format zoom capped at 48 with vertical fit so rocky peak & underside never clip
+  const barReserve = width >= 960 ? 74 : 122;
+  const usableH = Math.max(260, height - barReserve - 24);
+  const fit = Math.min(width / 17.5, usableH / 16.0);
+  return Math.max(MIN_ZOOM, Math.min(48, fit));
+}
+
+function createSkyGradientTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 4;
+  c.height = 512;
+  const g = c.getContext('2d')!;
+  const grad = g.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0.0, '#6cb6ea');
+  grad.addColorStop(0.55, '#bce4fa');
+  grad.addColorStop(1.0, '#e2f3fc');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 4, 512);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export interface SceneRig {
+  renderer: THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.OrthographicCamera;
+  sunLight: THREE.DirectionalLight;
+  view: CameraGoal;
+  goal: CameraGoal;
+  pointLights: THREE.PointLight[];
+  dustMotes: THREE.Points;
+  updateDust: (timeSec: number) => void;
+  updateLights: (positions: Array<[number, number, number]>, timeSec: number) => void;
+  resetView: (width: number, height: number) => void;
+  stepCamera: (dt: number) => void;
+  resize: (width: number, height: number) => void;
+  dispose: () => void;
+}
+
+export function createSceneRig(container: HTMLElement): SceneRig {
+  const renderer = new THREE.WebGLRenderer({
+    antialias: true,
+    alpha: false,
+    powerPreference: 'high-performance',
+    preserveDrawingBuffer: true,
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.autoUpdate = false;
+  container.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const skyTex = createSkyGradientTexture();
+  scene.background = skyTex;
+
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 400);
+
+  // 3-Point Studio Lighting
+  const sunLight = new THREE.DirectionalLight(0xfff3d6, 2.35);
+  sunLight.position.set(15, 24, 10);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.bias = -0.0006;
+  sunLight.shadow.normalBias = 0.02;
+  sunLight.shadow.radius = 3.5;
+  sunLight.shadow.camera.left = -11.5;
+  sunLight.shadow.camera.right = 11.5;
+  sunLight.shadow.camera.top = 11.5;
+  sunLight.shadow.camera.bottom = -11.5;
+  sunLight.shadow.camera.near = 2;
+  sunLight.shadow.camera.far = 64;
+  scene.add(sunLight);
+
+  const hemiLight = new THREE.HemisphereLight(0xc8ecff, 0x5c9c2e, 1.05);
+  scene.add(hemiLight);
+
+  const rimLight = new THREE.DirectionalLight(0xcfe0ff, 0.65);
+  rimLight.position.set(-14, 11, -15);
+  scene.add(rimLight);
+
+  // Pool of up to 8 dynamic warm PointLights for lanterns and lit furnaces
+  const pointLights: THREE.PointLight[] = [];
+  for (let i = 0; i < 8; i++) {
+    const pl = new THREE.PointLight(0xffa838, 0, 7.5, 1.6);
+    pl.castShadow = false;
+    pl.visible = false;
+    scene.add(pl);
+    pointLights.push(pl);
+  }
+
+  // Subtle ambient floating dust motes (~45 particles)
+  const MOTE_COUNT = 45;
+  const moteBase = new Float32Array(MOTE_COUNT * 3);
+  const motePos = new Float32Array(MOTE_COUNT * 3);
+  const motePhase = new Float32Array(MOTE_COUNT);
+  for (let i = 0; i < MOTE_COUNT; i++) {
+    const bx = (Math.random() - 0.5) * 14;
+    const by = -0.5 + Math.random() * 9.5;
+    const bz = (Math.random() - 0.5) * 14;
+    moteBase[i * 3] = motePos[i * 3] = bx;
+    moteBase[i * 3 + 1] = motePos[i * 3 + 1] = by;
+    moteBase[i * 3 + 2] = motePos[i * 3 + 2] = bz;
+    motePhase[i] = Math.random() * Math.PI * 2;
+  }
+  const moteGeo = new THREE.BufferGeometry();
+  moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+  const moteMat = new THREE.PointsMaterial({
+    color: 0xffffff,
+    size: 0.14,
+    sizeAttenuation: false,
+    transparent: true,
+    opacity: 0.5,
+    depthWrite: false,
+  });
+  const dustMotes = new THREE.Points(moteGeo, moteMat);
+  scene.add(dustMotes);
+
+  const initW = container.clientWidth || 1133;
+  const initH = container.clientHeight || 712;
+  const initZoom = computeDefaultZoom(initW, initH);
+
+  const view: CameraGoal = {
+    theta: START_THETA,
+    phi: START_PHI,
+    zoom: initZoom,
+    target: START_TARGET.clone(),
+  };
+  const goal: CameraGoal = {
+    theta: START_THETA,
+    phi: START_PHI,
+    zoom: initZoom,
+    target: START_TARGET.clone(),
+  };
+
+  const applyCamera = () => {
+    camera.position.set(
+      view.target.x + CAMERA_RADIUS * Math.sin(view.phi) * Math.sin(view.theta),
+      view.target.y + CAMERA_RADIUS * Math.cos(view.phi),
+      view.target.z + CAMERA_RADIUS * Math.sin(view.phi) * Math.cos(view.theta),
+    );
+    camera.zoom = view.zoom;
+    camera.updateProjectionMatrix();
+    camera.lookAt(view.target);
+  };
+
+  const resize = (width: number, height: number) => {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    renderer.setSize(w, h, false);
+    camera.left = -w / 2;
+    camera.right = w / 2;
+    camera.top = h / 2;
+    camera.bottom = -h / 2;
+    applyCamera();
+  };
+
+  const stepCamera = (dt: number) => {
+    const k = 1 - Math.pow(0.0001, dt);
+    view.theta += (goal.theta - view.theta) * k;
+    view.phi += (goal.phi - view.phi) * k;
+    view.zoom += (goal.zoom - view.zoom) * k;
+    view.target.lerp(goal.target, k);
+    applyCamera();
+  };
+
+  const resetView = (width: number, height: number) => {
+    goal.theta = START_THETA;
+    goal.phi = START_PHI;
+    goal.zoom = computeDefaultZoom(width, height);
+    goal.target.copy(START_TARGET);
+  };
+
+  const updateDust = (timeSec: number) => {
+    const attr = moteGeo.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < MOTE_COUNT; i++) {
+      const p = motePhase[i];
+      attr.setXYZ(
+        i,
+        moteBase[i * 3] + Math.sin(timeSec * 0.25 + p) * 0.45,
+        moteBase[i * 3 + 1] + Math.cos(timeSec * 0.32 + p * 1.4) * 0.35,
+        moteBase[i * 3 + 2] + Math.sin(timeSec * 0.2 + p * 0.8) * 0.45,
+      );
+    }
+    attr.needsUpdate = true;
+  };
+
+  const updateLights = (positions: Array<[number, number, number]>, timeSec: number) => {
+    for (let i = 0; i < pointLights.length; i++) {
+      const pl = pointLights[i];
+      if (i < positions.length) {
+        const [x, y, z] = positions[i];
+        pl.visible = true;
+        pl.position.set(x, y + 0.15, z);
+        const flicker = 1 + Math.sin(timeSec * 6.5 + i * 2.1) * 0.08 + Math.cos(timeSec * 11.3 + i) * 0.05;
+        pl.intensity = 2.6 * flicker;
+      } else {
+        pl.visible = false;
+        pl.intensity = 0;
+      }
+    }
+  };
+
+  const dispose = () => {
+    skyTex.dispose();
+    moteGeo.dispose();
+    moteMat.dispose();
+    renderer.dispose();
+  };
+
+  resize(initW, initH);
+
+  return {
+    renderer,
+    scene,
+    camera,
+    sunLight,
+    view,
+    goal,
+    pointLights,
+    dustMotes,
+    updateDust,
+    updateLights,
+    resetView,
+    stepCamera,
+    resize,
+    dispose,
+  };
+}
