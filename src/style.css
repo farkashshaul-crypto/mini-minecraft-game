@@ -1077,3 +1077,9 @@ button:focus-visible {
     height: 48px;
   }
 }
+
+@media (max-height: 520px) {
+  .modal-wrap {
+    top: calc(8px + env(safe-area-inset-top));
+  }
+}

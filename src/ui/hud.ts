@@ -13,6 +13,8 @@ export const SVG_ICONS = {
   soundOn: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4V9z" fill="currentColor"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
   soundOff: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4V9z" fill="currentColor"/><path d="M16.5 9l5 6M21.5 9l-5 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>`,
   newWorld: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 10-2.3 5.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M20 6v6h-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  expand: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  collapse: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   flame: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.5 2.5C14 6 18 8.5 18 14a6 6 0 11-12 0c0-2.9 1.6-5.2 3.3-6.8-.1 1.6.6 2.7 1.7 3-.3-2.5.4-5.4 1.5-7.7z" fill="#ff7b1c"/><path d="M12 11.2c1.1 1.4 2.5 2.8 2.5 4.9a2.5 2.5 0 01-5 0c0-1.9 1.2-3.4 2.5-4.9z" fill="#ffe478"/></svg>`,
 } as const;
 
@@ -49,6 +51,8 @@ export function createHud(
   const uiRoot = document.getElementById('ui')!;
   const btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
   const btnNewWorld = document.getElementById('btn-new-world') as HTMLButtonElement;
+  const btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement | null;
+  const appEl = document.getElementById('app') as HTMLElement;
   const peelBadge = document.getElementById('peel-badge') as HTMLButtonElement;
   const toastEl = document.getElementById('toast') as HTMLDivElement;
   const floatLayer = document.getElementById('float-layer') as HTMLDivElement;
@@ -80,6 +84,7 @@ export function createHud(
   btnReset.querySelector('.ic')!.innerHTML = SVG_ICONS.reset;
   btnMute.innerHTML = SVG_ICONS.soundOn;
   btnNewWorld.innerHTML = SVG_ICONS.newWorld;
+  if (btnFullscreen) btnFullscreen.innerHTML = SVG_ICONS.expand;
 
   let toastTimer: number | null = null;
 
@@ -168,6 +173,42 @@ export function createHud(
   const closeResetModal = () => {
     resetModal.hidden = true;
   };
+
+  const getFullscreenEl = (): Element | null => {
+    const d = document as Document & { webkitFullscreenElement?: Element | null };
+    return document.fullscreenElement ?? d.webkitFullscreenElement ?? null;
+  };
+
+  const syncFullscreenIcon = () => {
+    if (!btnFullscreen) return;
+    const isFs = Boolean(getFullscreenEl());
+    btnFullscreen.innerHTML = isFs ? SVG_ICONS.collapse : SVG_ICONS.expand;
+    btnFullscreen.setAttribute('aria-label', isFs ? 'יציאה ממסך מלא' : 'מסך מלא');
+    btnFullscreen.setAttribute('title', isFs ? 'יציאה ממסך מלא' : 'מסך מלא');
+  };
+
+  if (btnFullscreen) {
+    btnFullscreen.addEventListener('click', () => {
+      const d = document as Document & { webkitExitFullscreen?: () => Promise<void> | void };
+      const el = appEl as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+      try {
+        const op = getFullscreenEl()
+          ? (document.exitFullscreen?.() ?? d.webkitExitFullscreen?.())
+          : (el.requestFullscreen?.() ?? el.webkitRequestFullscreen?.());
+        if (op && typeof op.then === 'function') {
+          void op.catch(() => {
+            showToast('להגדלה למסך מלא, פתחו את כרטיס התצוגה של המשחק', 'info');
+          });
+        } else if (!op && !getFullscreenEl()) {
+          showToast('להגדלה למסך מלא, פתחו את כרטיס התצוגה של המשחק', 'info');
+        }
+      } catch {
+        showToast('להגדלה למסך מלא, פתחו את כרטיס התצוגה של המשחק', 'info');
+      }
+    });
+    document.addEventListener('fullscreenchange', syncFullscreenIcon);
+    document.addEventListener('webkitfullscreenchange', syncFullscreenIcon);
+  }
 
   btnMine.addEventListener('click', () => callbacks.onMode('mine'));
   btnPlace.addEventListener('click', () => callbacks.onMode('place'));
