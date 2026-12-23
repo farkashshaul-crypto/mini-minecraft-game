@@ -57,7 +57,8 @@ export interface SceneRig {
   updateLights: (positions: Array<[number, number, number]>, timeSec: number) => void;
   resetView: (width: number, height: number) => void;
   stepCamera: (dt: number) => void;
-  resize: (width: number, height: number) => void;
+  resize: (width: number, height: number, autoFitZoom?: boolean) => boolean;
+  markTexturesNeedsUpdate: () => void;
   dispose: () => void;
 }
 
@@ -171,15 +172,33 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     camera.lookAt(view.target);
   };
 
-  const resize = (width: number, height: number) => {
-    const w = Math.max(1, width);
-    const h = Math.max(1, height);
+  const resize = (width: number, height: number, autoFitZoom = false): boolean => {
+    if (width < 8 || height < 8) {
+      return false;
+    }
+    const w = Math.floor(width);
+    const h = Math.floor(height);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(w, h, false);
     camera.left = -w / 2;
     camera.right = w / 2;
     camera.top = h / 2;
     camera.bottom = -h / 2;
+    if (autoFitZoom) {
+      const nextZoom = computeDefaultZoom(w, h);
+      view.zoom = nextZoom;
+      goal.zoom = nextZoom;
+    } else {
+      goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, goal.zoom));
+      view.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, view.zoom));
+    }
     applyCamera();
+    return true;
+  };
+
+  const markTexturesNeedsUpdate = () => {
+    skyTex.needsUpdate = true;
+    renderer.shadowMap.needsUpdate = true;
   };
 
   const stepCamera = (dt: number) => {
@@ -235,7 +254,7 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     renderer.dispose();
   };
 
-  resize(initW, initH);
+  resize(initW, initH, true);
 
   return {
     renderer,
@@ -251,6 +270,7 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     resetView,
     stepCamera,
     resize,
+    markTexturesNeedsUpdate,
     dispose,
   };
 }

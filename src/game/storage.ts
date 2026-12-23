@@ -2,6 +2,26 @@ import type { BlockId, FurnaceState, ItemId, SavedGameState, WorldCell } from '.
 
 const STORAGE_KEY = 'mini_minecraft_he_v2';
 
+let memoryStore: string | null = null;
+let storageMode: 'localStorage' | 'memory' = 'localStorage';
+
+function getSafeLocalStorage(): Storage | null {
+  try {
+    const ls = window.localStorage;
+    // Probe access in case WKWebView/sandboxed iframe throws SecurityError
+    void ls.length;
+    storageMode = 'localStorage';
+    return ls;
+  } catch {
+    storageMode = 'memory';
+    return null;
+  }
+}
+
+export function getStorageMode(): 'localStorage' | 'memory' {
+  return storageMode;
+}
+
 export function emptyFurnaceState(): FurnaceState {
   return {
     input: null,
@@ -25,31 +45,47 @@ export function saveGameState(state: {
   muted: boolean;
   furnace: FurnaceState;
 }): void {
+  const blocks: Array<[string, BlockId, 0 | 1 | 2 | 3]> = [];
+  state.world.forEach((cell, key) => {
+    blocks.push([key, cell.type, cell.rot]);
+  });
+  const payload: SavedGameState = {
+    version: 2,
+    blocks,
+    inv: { ...state.inv },
+    selected: state.selected,
+    unlocked: Array.from(state.unlocked),
+    craftedFurnace: state.craftedFurnace,
+    muted: state.muted,
+    furnace: { ...state.furnace },
+  };
+  const serialized = JSON.stringify(payload);
+  memoryStore = serialized;
+
   try {
-    const blocks: Array<[string, BlockId, 0 | 1 | 2 | 3]> = [];
-    state.world.forEach((cell, key) => {
-      blocks.push([key, cell.type, cell.rot]);
-    });
-    const payload: SavedGameState = {
-      version: 2,
-      blocks,
-      inv: { ...state.inv },
-      selected: state.selected,
-      unlocked: Array.from(state.unlocked),
-      craftedFurnace: state.craftedFurnace,
-      muted: state.muted,
-      furnace: { ...state.furnace },
-    };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    const ls = getSafeLocalStorage();
+    if (ls) {
+      ls.setItem(STORAGE_KEY, serialized);
+    }
   } catch {
-    // Ignore storage quota or private browsing errors gracefully
+    storageMode = 'memory';
   }
 }
 
 export function loadGameState(): SavedGameState | null {
+  let raw: string | null = null;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
+    const ls = getSafeLocalStorage();
+    if (ls) {
+      raw = ls.getItem(STORAGE_KEY);
+    }
+  } catch {
+    storageMode = 'memory';
+  }
+  if (raw === null) raw = memoryStore;
+  if (!raw) return null;
+
+  try {
     const parsed = JSON.parse(raw) as Partial<SavedGameState>;
     if (parsed.version !== 2 || !Array.isArray(parsed.blocks) || !parsed.inv) {
       return null;
@@ -70,9 +106,13 @@ export function loadGameState(): SavedGameState | null {
 }
 
 export function clearGameState(): void {
+  memoryStore = null;
   try {
-    window.localStorage.removeItem(STORAGE_KEY);
+    const ls = getSafeLocalStorage();
+    if (ls) {
+      ls.removeItem(STORAGE_KEY);
+    }
   } catch {
-    // Ignore storage errors
+    storageMode = 'memory';
   }
 }

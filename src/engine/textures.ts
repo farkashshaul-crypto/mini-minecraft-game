@@ -785,6 +785,7 @@ function renderIsoBlockIcon(top: HTMLCanvasElement, left: HTMLCanvasElement, rig
 export interface AssetBank {
   materials: Record<BlockId | 'furnace_lit', THREE.Material | THREE.Material[]>;
   iconURL: Record<ItemId, string>;
+  markNeedsUpdate: () => void;
   dispose: () => void;
 }
 
@@ -934,6 +935,14 @@ export function createAssetBank(): AssetBank {
     }
   }
 
+  const markNeedsUpdate = () => {
+    for (const s of Object.values(texSets)) {
+      s.color.needsUpdate = true;
+      s.bump.needsUpdate = true;
+      s.rough.needsUpdate = true;
+    }
+  };
+
   const dispose = () => {
     for (const s of Object.values(texSets)) {
       s.color.dispose();
@@ -946,5 +955,5 @@ export function createAssetBank(): AssetBank {
     }
   };
 
-  return { materials, iconURL, dispose };
+  return { materials, iconURL, markNeedsUpdate, dispose };
 }

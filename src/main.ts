@@ -22,7 +22,7 @@ import {
   parseCoordKey,
   toWorldPos,
 } from './game/worldGen.ts';
-import { clearGameState, emptyFurnaceState, loadGameState, saveGameState } from './game/storage.ts';
+import { clearGameState, emptyFurnaceState, getStorageMode, loadGameState, saveGameState } from './game/storage.ts';
 import { createHud } from './ui/hud.ts';
 import { createCraftingUI } from './ui/crafting.ts';
 import { createFurnaceUI } from './ui/furnace.ts';
@@ -68,12 +68,28 @@ function boot(): void {
   const fallbackEl = document.getElementById('fallback') as HTMLDivElement;
   const sceneWrap = document.getElementById('scene') as HTMLDivElement;
 
+  const showWebGLFallback = (message: string) => {
+    fallbackEl.innerHTML = '';
+    const msg = document.createElement('div');
+    msg.textContent = message;
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.textContent = 'רענון תצוגה';
+    retryBtn.addEventListener('click', () => window.location.reload());
+    fallbackEl.appendChild(msg);
+    fallbackEl.appendChild(retryBtn);
+    fallbackEl.hidden = false;
+  };
+
   let rig: ReturnType<typeof createSceneRig>;
   try {
     rig = createSceneRig(sceneWrap);
+    if (!rig.renderer.getContext()) {
+      showWebGLFallback('הדפדפן לא הצליח להפעיל תצוגה תלת-ממדית. נסו לרענן את התצוגה.');
+      return;
+    }
   } catch {
-    fallbackEl.hidden = false;
-    fallbackEl.textContent = 'הדפדפן לא תומך בתלת-ממד. נסו לפתוח בדפדפן כרום או ספארי מעודכנים.';
+    showWebGLFallback('הדפדפן לא תומך בתלת-ממד. נסו לפתוח בדפדפן כרום או ספארי מעודכנים.');
     return;
   }
 
@@ -90,6 +106,8 @@ function boot(): void {
   let craftedFurnace = false;
   let peelLevel = 0;
   let worldDirty = true;
+  let contextLost = false;
+  let userAdjustedZoom = false;
   let springs: SpringAnim[] = [];
   let flashTimer = 0;
   let hoverKey: string | null = null;
@@ -517,6 +535,7 @@ function boot(): void {
     },
     onResetView: () => {
       audio.unlock();
+      userAdjustedZoom = false;
       rig.resetView(sceneWrap.clientWidth, sceneWrap.clientHeight);
       audio.play('click');
     },
@@ -603,6 +622,7 @@ function boot(): void {
     hud.setPeelLevel(0);
     hud.setFurnaceActive(false);
     hud.renderHotbar(inv, selected);
+    userAdjustedZoom = false;
     rig.resetView(sceneWrap.clientWidth, sceneWrap.clientHeight);
     worldDirty = true;
     persist();
@@ -767,6 +787,7 @@ function boot(): void {
     if (gesture.pinch && ptrs.size >= 2) {
       const ps = pinchStats();
       if (gesture.d > 0) {
+        userAdjustedZoom = true;
         rig.goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, (rig.goal.zoom * ps.d) / gesture.d));
       }
       panByPixels(ps.mx - gesture.mx, ps.my - gesture.my);
@@ -812,10 +833,13 @@ function boot(): void {
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  // Prevent touch-orbit drags from scrolling or pulling the outer Antigravity WebView
+  canvas.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
   canvas.addEventListener(
     'wheel',
     (e) => {
       e.preventDefault();
+      userAdjustedZoom = true;
       rig.goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, rig.goal.zoom * Math.exp(-e.deltaY * 0.0014)));
     },
     { passive: false },
@@ -823,6 +847,28 @@ function boot(): void {
   // Prevent Safari pinch-page zoom gestures over canvas
   canvas.addEventListener('gesturestart', (e) => e.preventDefault());
   canvas.addEventListener('gesturechange', (e) => e.preventDefault());
+
+  // ------- WebGL Context Loss & Restoration (iPadOS WKWebView suspend/resize) -------
+  canvas.addEventListener(
+    'webglcontextlost',
+    (e) => {
+      e.preventDefault();
+      contextLost = true;
+    },
+    false,
+  );
+  canvas.addEventListener(
+    'webglcontextrestored',
+    () => {
+      contextLost = false;
+      fallbackEl.hidden = true;
+      assets.markNeedsUpdate();
+      rig.markTexturesNeedsUpdate();
+      worldDirty = true;
+      syncResize(true);
+    },
+    false,
+  );
 
   // ------- Restore Saved State or Generate Starter Island -------
   const saved = loadGameState();
@@ -851,8 +897,35 @@ function boot(): void {
   hud.renderHotbar(inv, selected);
   worldDirty = true;
 
-  // ------- Animation Loop -------
+  // ------- ResizeObserver & Immediate Synchronous Re-Render -------
   let lastSizeKey = '';
+  const syncResize = (forceRender = false) => {
+    const cw = sceneWrap.clientWidth;
+    const ch = sceneWrap.clientHeight;
+    if (cw < 8 || ch < 8) return;
+    const sizeKey = `${cw}x${ch}`;
+    const changed = sizeKey !== lastSizeKey;
+    if (changed || forceRender) {
+      lastSizeKey = sizeKey;
+      const resized = rig.resize(cw, ch, !userAdjustedZoom);
+      if (resized && !contextLost) {
+        if (worldDirty) rebuildWorldMeshes();
+        rig.renderer.render(rig.scene, rig.camera);
+      }
+    }
+  };
+
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => syncResize(true));
+    resizeObserver.observe(sceneWrap);
+  }
+  const onViewportResize = () => syncResize(true);
+  window.addEventListener('resize', onViewportResize);
+  window.visualViewport?.addEventListener('resize', onViewportResize);
+  syncResize(true);
+
+  // ------- Animation Loop -------
   let lastTime = performance.now();
   let frames = 0;
 
@@ -862,12 +935,11 @@ function boot(): void {
     const tSec = now * 0.001;
     frames++;
 
-    const cw = sceneWrap.clientWidth || 1;
-    const ch = sceneWrap.clientHeight || 1;
-    const sizeKey = `${cw}x${ch}`;
-    if (sizeKey !== lastSizeKey) {
-      lastSizeKey = sizeKey;
-      rig.resize(cw, ch);
+    syncResize(false);
+
+    if (contextLost || sceneWrap.clientWidth < 8 || sceneWrap.clientHeight < 8) {
+      requestAnimationFrame(loop);
+      return;
     }
 
     // Spring block animations
@@ -942,6 +1014,12 @@ function boot(): void {
     get craftedFurnace() {
       return craftedFurnace;
     },
+    get contextLost() {
+      return contextLost;
+    },
+    get storageMode() {
+      return getStorageMode();
+    },
     get frames() {
       return frames;
     },
@@ -971,6 +1049,9 @@ function boot(): void {
       };
     },
     dispose() {
+      resizeObserver?.disconnect();
+      window.removeEventListener('resize', onViewportResize);
+      window.visualViewport?.removeEventListener('resize', onViewportResize);
       assets.dispose();
       rig.dispose();
     },
