@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium } from 'playwright';
+import { chromium, webkit } from 'playwright';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const ARTIFACT_DIR =
@@ -522,40 +522,168 @@ async function waitCameraSettled(page) {
       await ctx.close();
     }
 
-    // 10. Verify WebGL-blocked shows clear Hebrew card with direct link (NO silent 2D fallback)
-    {
-      const ctx = await browser.newContext({
-        viewport: { width: 744, height: 1133 },
-        hasTouch: true,
-        isMobile: true,
-        deviceScaleFactor: 2,
-      });
-      await ctx.addInitScript(() => {
-        const orig = HTMLCanvasElement.prototype.getContext;
-        HTMLCanvasElement.prototype.getContext = function (type, attrs) {
-          if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') return null;
-          return orig.call(this, type, attrs);
-        };
-      });
-      const page = await ctx.newPage();
-      await page.goto('http://127.0.0.1:4179/', { waitUntil: 'load', timeout: 30000 });
-      await page.waitForTimeout(300);
-      const fb = await page.evaluate(() => {
-        const el = document.getElementById('fallback');
-        const link = el.querySelector('a.fb-link');
-        return {
-          visible: !el.hidden,
-          hasGameHook: Boolean(window.__game),
-          text: el.innerText,
-          href: link?.getAttribute('href'),
-        };
-      });
-      check(
-        'Blocked WebGL shows Hebrew WebGL-required card with direct HTTPS link (zero silent 2D fallback)',
-        fb.visible && !fb.hasGameHook && fb.text.includes('תצוגת התלת-ממד אינה זמינה') && fb.href === 'https://farkashshaul-crypto.github.io/mini-minecraft-game/',
-        fb,
-      );
-      await ctx.close();
+    // 10. Exact photo-1.jpg Embedded Preview Reproduction (WebGL === null) in BOTH Chromium and WebKit
+    const softEngines = [
+      { name: 'chromium', launcher: chromium, launchOpts: { args: ['--disable-dev-shm-usage'] } },
+      {
+        name: 'webkit',
+        launcher: webkit,
+        launchOpts: fs.existsSync('/opt/ms-playwright/webkit-2388/pw_run.sh')
+          ? { executablePath: '/opt/ms-playwright/webkit-2388/pw_run.sh' }
+          : {},
+      },
+    ];
+
+    for (const eng of softEngines) {
+      let engBrowser;
+      try {
+        engBrowser = await eng.launcher.launch(eng.launchOpts);
+      } catch (err) {
+        check(`Launch ${eng.name} for embedded software3d preview suite`, false, String(err));
+        continue;
+      }
+      try {
+        for (const [w, h] of [
+          [1133, 712],
+          [744, 1133],
+          [560, 712],
+        ]) {
+          const ctx = await engBrowser.newContext({
+            viewport: { width: w, height: h },
+            hasTouch: true,
+            isMobile: true,
+            deviceScaleFactor: 2,
+            userAgent:
+              'Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+          });
+          await ctx.addInitScript(() => {
+            const orig = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+              if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') return null;
+              return orig.call(this, type, attrs);
+            };
+          });
+          const page = await ctx.newPage();
+          const cErrs = [];
+          const pErrs = [];
+          page.on('console', (m) => { if (m.type() === 'error') cErrs.push(m.text()); });
+          page.on('pageerror', (e) => pErrs.push(String(e)));
+
+          const sTag = `SOFT3D_${eng.name.toUpperCase()} ${w}×${h}`;
+          await page.goto('file://' + SINGLE_FILE_PATH, { waitUntil: 'load', timeout: 30000 });
+          await page.waitForFunction(() => window.__game && window.__game.frames >= 6, null, {
+            polling: 200,
+            timeout: 30000,
+          });
+          await page.waitForTimeout(250);
+
+          const st = await page.evaluate(() => {
+            const sc = document.getElementById('scene').getBoundingClientRect();
+            const cv = document.querySelector('#scene canvas').getBoundingClientRect();
+            const d = window.__mmDiag;
+            const btns = Array.from(document.querySelectorAll('.keys .key'));
+            const tops = new Set(btns.map((b) => Math.round(b.getBoundingClientRect().top)));
+            const bad = [];
+            for (const b of btns) {
+              const r = b.getBoundingClientRect();
+              const tx = b.querySelector('.tx')?.getBoundingClientRect();
+              if (r.width < 48 || r.height < 48) bad.push(b.id + ':size');
+              if (r.left < 3 || r.right > window.innerWidth - 3) bad.push(b.id + ':bounds');
+              if (tx && (tx.left < r.left - 1 || tx.right > r.right + 1)) bad.push(b.id + ':clip');
+            }
+            return {
+              backend: window.__game.backend,
+              diagHidden: document.getElementById('diag-banner').hidden,
+              fbHidden: document.getElementById('fallback').hidden,
+              gpu: window.__game.gpuConfig,
+              allGreen: d.allGreen(),
+              lamps: [d.lampWebGL(), d.lampCanvas(), d.lampAssets(), d.lampAudioTouch()].map((l) => l.state),
+              sceneH: Math.round(sc.height),
+              canvasH: Math.round(cv.height),
+              sample: window.__game.sampleColors(),
+              rows: tops.size,
+              bad,
+            };
+          });
+
+          const expectRows = w >= 960 ? 1 : 2;
+          check(
+            `${sTag}: software3d DPR 2.0, zero error banner, 4 green lamps, full height, >80 colors, ${expectRows} row(s), 0 clipped`,
+            st.backend === 'software3d' &&
+              st.diagHidden &&
+              st.fbHidden &&
+              st.gpu.pixelRatio === 2 &&
+              st.allGreen &&
+              st.sceneH === h &&
+              st.canvasH === h &&
+              st.sample.colors > 80 &&
+              st.rows === expectRows &&
+              st.bad.length === 0,
+            st,
+          );
+
+          if (eng.name === 'chromium') {
+            await page.screenshot({ path: path.join(SHOTS_DIR, `preview_soft3d_${w}x${h}.png`) });
+          }
+
+          // Full gameplay check on embedded preview mode: hold-to-mine -> 2x2 craft -> place table -> 3x3 craft
+          const logTarget = await findTappableBlock(page, 'log');
+          if (logTarget) {
+            await page.evaluate(({ x, y }) => {
+              const c = document.querySelector('#scene canvas');
+              c.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 91, pointerType: 'touch', isPrimary: true, clientX: x, clientY: y }));
+            }, logTarget);
+            await page.waitForTimeout(260);
+            const ringOn = await page.evaluate(() => !document.getElementById('mine-ring').hidden);
+            await page.waitForTimeout(650);
+            await page.evaluate(({ x, y }) => {
+              const c = document.querySelector('#scene canvas');
+              c.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 91, pointerType: 'touch', isPrimary: true, clientX: x, clientY: y }));
+            }, logTarget);
+            await page.waitForTimeout(200);
+            const logCnt = await page.evaluate(() => window.__game.inv.log || 0);
+            check(`${sTag}: hold-to-mine ring mines oak log`, ringOn && logCnt >= 1, { ringOn, logCnt });
+          } else {
+            check(`${sTag}: found tappable oak log`, false);
+          }
+
+          await page.locator('#btn-craft').tap();
+          await page.waitForTimeout(140);
+          const c2 = await page.evaluate(() => document.querySelectorAll('#grid .cell').length);
+          await page.locator('#book-list .recipe.ready[data-r="planks"]').tap();
+          await page.waitForTimeout(100);
+          await page.locator('#out').tap();
+          await page.waitForTimeout(100);
+          await page.locator('#book-list .recipe.ready[data-r="table"]').tap();
+          await page.waitForTimeout(100);
+          await page.locator('#out').tap();
+          await page.waitForTimeout(160);
+
+          const grassTarget = await findTappableBlock(page, 'grass', [0, 1, 0]);
+          if (grassTarget) {
+            await page.touchscreen.tap(grassTarget.x, grassTarget.y);
+            await page.waitForTimeout(200);
+          }
+          await page.locator('#btn-craft').tap();
+          await page.waitForTimeout(140);
+          const c3 = await page.evaluate(() => document.querySelectorAll('#grid .cell').length);
+          await page.locator('#btn-craft-close').tap();
+          check(`${sTag}: 2×2 crafting -> place table -> unlocks 3×3`, c2 === 4 && c3 === 9, { c2, c3 });
+
+          if (eng.name === 'chromium' && w === 1133) {
+            await page.locator('#btn-health').tap();
+            await page.waitForTimeout(180);
+            await page.screenshot({ path: path.join(SHOTS_DIR, 'preview_soft3d_health_1133x712.png') });
+            await page.locator('#cp-close').tap();
+          }
+
+          check(`${sTag}: 0 console errors & 0 page errors`, cErrs.length === 0 && pErrs.length === 0, { cErrs, pErrs });
+          await page.evaluate(() => window.__game?.dispose?.());
+          await ctx.close();
+        }
+      } finally {
+        await engBrowser.close();
+      }
     }
   } finally {
     await browser.close();

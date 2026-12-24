@@ -14,7 +14,9 @@ import {
   MIN_POLAR,
   MIN_ZOOM,
   createSceneRig,
+  type FrameRenderInput,
 } from './engine/scene.ts';
+import type { RenderChipItem } from './engine/software3d.ts';
 import { GameAudio } from './engine/audio.ts';
 import {
   FLOWER_SPOTS,
@@ -135,7 +137,7 @@ function boot(): void {
 
   let rig: ReturnType<typeof createSceneRig>;
   try {
-    rig = createSceneRig(sceneWrap);
+    rig = createSceneRig(sceneWrap, assets, underClusters);
   } catch (err) {
     showWebGLBlockedCard(err instanceof Error ? err.message : String(err), err);
     return;
@@ -155,7 +157,10 @@ function boot(): void {
   let userAdjustedZoom = false;
   let springs: SpringAnim[] = [];
   let flashTimer = 0;
+  let flashKey: string | null = null;
   let hoverKey: string | null = null;
+  let highlightKey: string | null = null;
+  let highlightNormal: THREE.Vector3 | null = null;
   let highlightOpacity = 0.24;
   let lastCrackleAt = 0;
   let mineHold: MineHoldState | null = null;
@@ -447,6 +452,8 @@ function boot(): void {
     );
     hlFace.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
     hlFace.visible = true;
+    highlightKey = key;
+    highlightNormal = normal.clone();
   };
 
   const flashBlock = (key: string, normal?: THREE.Vector3) => {
@@ -455,6 +462,7 @@ function boot(): void {
     flashCube.position.set(wx, wy, wz);
     flashCube.visible = true;
     flashTimer = 0.16;
+    flashKey = key;
     if (normal) showSelectionOutline(key, normal);
   };
 
@@ -1086,6 +1094,8 @@ function boot(): void {
             showSelectionOutline(hit.key, hit.normal);
           } else {
             hoverKey = null;
+            highlightKey = null;
+            highlightNormal = null;
             hlWire.visible = false;
             hlFace.visible = false;
           }
@@ -1283,6 +1293,42 @@ function boot(): void {
   worldDirty = true;
 
   // ------- ResizeObserver & Immediate Synchronous Re-Render -------
+  const springSnapshots: Array<{ key: string; scale: number }> = [];
+  const chipSnapshots: RenderChipItem[] = [];
+  const buildFrameInput = (timeSec: number): FrameRenderInput | undefined => {
+    if (rig.backend !== 'software3d') return undefined;
+    springSnapshots.length = 0;
+    for (let i = 0; i < springs.length; i++) {
+      const s = springs[i];
+      springSnapshots.push({ key: s.key, scale: springScale(s.elapsed / s.duration) });
+    }
+    chipSnapshots.length = 0;
+    for (let i = 0; i < chips.length; i++) {
+      const c = chips[i];
+      chipSnapshots.push({
+        x: c.pos.x,
+        y: c.pos.y,
+        z: c.pos.z,
+        size: 0.16 * Math.min(1, c.life * 2.6),
+        color: c.color,
+      });
+    }
+    return {
+      world,
+      springs: springSnapshots,
+      chips: chipSnapshots,
+      lightPositions,
+      cutoffY: getCutoffY(),
+      peelLevel,
+      furnaceActive: furnaceState.active,
+      highlightKey,
+      highlightNormal,
+      highlightOpacity,
+      flashKey,
+      timeSec,
+    };
+  };
+
   let lastSizeKey = '';
   const syncResize = (forceRender = false) => {
     const cw = sceneWrap.clientWidth;
@@ -1295,7 +1341,7 @@ function boot(): void {
       const resized = rig.resize(cw, ch, !userAdjustedZoom);
       if (resized && !contextLost && !document.hidden) {
         if (worldDirty) rebuildWorldMeshes();
-        rig.renderScene();
+        rig.renderScene(buildFrameInput(performance.now() * 0.001));
       }
     }
   };
@@ -1386,9 +1432,14 @@ function boot(): void {
     if (flashTimer > 0) {
       flashTimer -= dt;
       flashCube.visible = flashTimer > 0;
-      if (flashTimer <= 0 && !hoverKey && !mineHold) {
-        hlWire.visible = false;
-        hlFace.visible = false;
+      if (flashTimer <= 0) {
+        flashKey = null;
+        if (!hoverKey && !mineHold) {
+          highlightKey = null;
+          highlightNormal = null;
+          hlWire.visible = false;
+          hlFace.visible = false;
+        }
       }
     } else if (hlFace.visible) {
       highlightOpacity = 0.16 + Math.sin(tSec * 5.2) * 0.08;
@@ -1399,19 +1450,19 @@ function boot(): void {
       updateChips(dt);
     }
 
-    rig.renderScene();
+    rig.renderScene(buildFrameInput(tSec));
     requestAnimationFrame(loop);
   };
 
   requestAnimationFrame(loop);
   fallbackEl.hidden = true;
 
-  // Diagnostic hook for automated Playwright WebGL2 QA
+  // Diagnostic hook for automated Playwright WebGL2 + WebGL-blocked QA
   (window as unknown as Record<string, unknown>).__game = {
     inv,
     world,
     get backend() {
-      return 'webgl';
+      return rig.backend;
     },
     get theme() {
       return rig.getTheme();
@@ -1473,7 +1524,7 @@ function boot(): void {
     },
     sampleColors() {
       if (!contextLost && worldDirty) rebuildWorldMeshes();
-      return rig.sampleColors();
+      return rig.sampleColors(buildFrameInput(performance.now() * 0.001));
     },
     screenOf(gx: number, gy: number, gz: number, n?: [number, number, number]) {
       const [wx, wy, wz] = toWorldPos(gx, gy, gz);

@@ -1,12 +1,37 @@
 import * as THREE from 'three';
-import type { AtmosphereTheme } from '../types.ts';
+import type { AtmosphereTheme, WorldCell } from '../types.ts';
+import type { AssetBank } from './textures.ts';
+import type { UnderCluster } from '../game/worldGen.ts';
+import {
+  StudioSoftware3DRenderer,
+  type RenderChipItem,
+  type RenderCloudItem,
+  type RenderSparkleItem,
+} from './software3d.ts';
 import { diagnostics } from '../state/diagnostics.ts';
+
+export type RenderBackend = 'webgl' | 'software3d';
 
 export interface CameraGoal {
   theta: number;
   phi: number;
   zoom: number;
   target: THREE.Vector3;
+}
+
+export interface FrameRenderInput {
+  world: Map<string, WorldCell>;
+  springs: Array<{ key: string; scale: number }>;
+  chips: RenderChipItem[];
+  lightPositions: Array<[number, number, number]>;
+  cutoffY: number;
+  peelLevel: number;
+  furnaceActive: boolean;
+  highlightKey: string | null;
+  highlightNormal: THREE.Vector3 | null;
+  highlightOpacity: number;
+  flashKey: string | null;
+  timeSec: number;
 }
 
 export const START_POS = new THREE.Vector3(20, 19, 20);
@@ -114,7 +139,8 @@ interface RenderTier {
   precision: 'highp' | 'mediump';
 }
 
-// 3 pure-WebGL live 3D tiers (zero silent 2D fallback)
+// 3 hardware WebGL tiers first; ONLY if all WebGL contexts return null (embedded iPad preview),
+// mount StudioSoftware3DRenderer at DPR 2.0 with real angled 4×4 sun shadows.
 const RENDER_TIERS: readonly RenderTier[] = [
   { name: 'מלא', antialias: true, shadows: true, shadowSize: 2048, power: 'default', dprCap: 2.0, precision: 'highp' },
   { name: 'מאוזן', antialias: false, shadows: true, shadowSize: 1024, power: 'default', dprCap: 2.0, precision: 'highp' },
@@ -128,6 +154,7 @@ interface SparkleParticle {
   color: THREE.Color;
   life: number;
   maxLife: number;
+  curScale: number;
 }
 
 interface CloudOrbitItem {
@@ -136,13 +163,18 @@ interface CloudOrbitItem {
   baseAngle: number;
   radius: number;
   baseY: number;
+  scale: number;
   speed: number;
   bobPhase: number;
+  curAng: number;
+  curY: number;
+  curOpacity: number;
 }
 
 export interface SceneRig {
+  readonly backend: RenderBackend;
   readonly canvas: HTMLCanvasElement;
-  readonly renderer: THREE.WebGLRenderer;
+  readonly renderer: THREE.WebGLRenderer | null;
   readonly scene: THREE.Scene;
   readonly camera: THREE.OrthographicCamera;
   readonly sunLight: THREE.DirectionalLight;
@@ -167,8 +199,8 @@ export interface SceneRig {
   resetView: (width: number, height: number) => void;
   stepCamera: (dt: number) => void;
   resize: (width: number, height: number, autoFitZoom?: boolean) => boolean;
-  renderScene: () => void;
-  sampleColors: () => { colors: number; lumaSpread: number; w: number; h: number };
+  renderScene: (frameInput?: FrameRenderInput) => void;
+  sampleColors: (frameInput?: FrameRenderInput) => { colors: number; lumaSpread: number; w: number; h: number };
   markTexturesNeedsUpdate: () => void;
   markShadowsDirty: () => void;
   setContextLostFlag: (lost: boolean) => void;
@@ -181,15 +213,73 @@ function errText(err: unknown): string {
   return String(err);
 }
 
-function tryCreateWebGLTier(container: HTMLElement): { renderer: THREE.WebGLRenderer; tier: RenderTier } {
-  let lastErr = '';
+function tryCreateWebGLTier(
+  container: HTMLElement,
+): { renderer: THREE.WebGLRenderer; tier: RenderTier } | null {
+  const ctxNames: Array<'webgl2' | 'webgl' | 'experimental-webgl'> = [
+    'webgl2',
+    'webgl',
+    'experimental-webgl',
+  ];
   for (let i = 0; i < RENDER_TIERS.length; i++) {
     const tier = RENDER_TIERS[i];
     const canvas = document.createElement('canvas');
     container.appendChild(canvas);
+    const attrs: WebGLContextAttributes = {
+      antialias: tier.antialias,
+      alpha: false,
+      depth: true,
+      stencil: false,
+      powerPreference: tier.power,
+      failIfMajorPerformanceCaveat: false,
+      preserveDrawingBuffer: false,
+    };
+    let gl: RenderingContext | null = null;
+    for (const name of ctxNames) {
+      try {
+        const candidate = canvas.getContext(name, attrs);
+        if (
+          candidate &&
+          typeof (candidate as WebGLRenderingContext).isContextLost === 'function' &&
+          !(candidate as WebGLRenderingContext).isContextLost()
+        ) {
+          gl = candidate;
+          break;
+        }
+      } catch {
+        // Ignore unavailable context name
+      }
+    }
+    if (!gl) {
+      try {
+        canvas.remove();
+      } catch {
+        // Ignore
+      }
+      // If even bare WebGL contexts are blocked, exit immediately with zero console errors
+      if (i === 0) {
+        let bareAvailable = false;
+        const probe = document.createElement('canvas');
+        for (const name of ctxNames) {
+          try {
+            const pc = probe.getContext(name) as WebGLRenderingContext | null;
+            if (pc) {
+              bareAvailable = true;
+              pc.getExtension?.('WEBGL_lose_context')?.loseContext();
+              break;
+            }
+          } catch {
+            // Ignore
+          }
+        }
+        if (!bareAvailable) return null;
+      }
+      continue;
+    }
     try {
       const r = new THREE.WebGLRenderer({
         canvas,
+        context: gl as WebGLRenderingContext,
         antialias: tier.antialias,
         alpha: false,
         depth: true,
@@ -199,17 +289,6 @@ function tryCreateWebGLTier(container: HTMLElement): { renderer: THREE.WebGLRend
         failIfMajorPerformanceCaveat: false,
         preserveDrawingBuffer: false,
       });
-      const gl = r.getContext();
-      if (!gl || gl.isContextLost()) {
-        try {
-          r.dispose();
-        } catch {
-          // Ignore
-        }
-        canvas.remove();
-        lastErr = 'ההקשר הגרפי נוצר במצב אבוד';
-        continue;
-      }
       r.outputColorSpace = THREE.SRGBColorSpace;
       r.toneMapping = THREE.ACESFilmicToneMapping;
       r.toneMappingExposure = 1.08;
@@ -232,8 +311,10 @@ function tryCreateWebGLTier(container: HTMLElement): { renderer: THREE.WebGLRend
       );
       return { renderer: r, tier };
     } catch (err) {
-      lastErr = errText(err);
-      diagnostics.add(i === 0 ? 'warn' : 'error', `אתחול WebGL ברמת «${tier.name}» נכשל: ${lastErr}`);
+      diagnostics.add(
+        'warn',
+        `ניסיון WebGL ברמת «${tier.name}» לא זמין: ${errText(err)}`,
+      );
       try {
         canvas.remove();
       } catch {
@@ -241,35 +322,43 @@ function tryCreateWebGLTier(container: HTMLElement): { renderer: THREE.WebGLRend
       }
     }
   }
-  const msg = lastErr || 'WebGL תלת-ממדי חסום בדפדפן או בתצוגה המקדימה';
-  diagnostics.reportStage({
-    sceneLabel: 'מיני-מיינקראפט עברי',
-    mode: 'blocked',
-    tier: '—',
-    cssW: container.clientWidth,
-    cssH: container.clientHeight,
-    pxW: 0,
-    pxH: 0,
-    dpr: 1,
-    fps: 0,
-    framesDrawn: 0,
-    pixelChecks: 0,
-    pixelVerified: false,
-    uniqueColors: 0,
-    lumaSpread: 0,
-    zeroSizeWaits: 0,
-    blockReason: msg,
-    contextLost: false,
-    shadows: false,
-    shadowMapSize: 0,
-    antialias: false,
-    updatedAt: Date.now(),
-  });
-  throw new Error(msg);
+  return null;
 }
 
-export function createSceneRig(container: HTMLElement): SceneRig {
-  const { renderer, tier } = tryCreateWebGLTier(container);
+export function createSceneRig(
+  container: HTMLElement,
+  assets: AssetBank,
+  underClusters: UnderCluster[],
+): SceneRig {
+  const webglAttempt = tryCreateWebGLTier(container);
+  let renderer: THREE.WebGLRenderer | null = null;
+  let softRenderer: StudioSoftware3DRenderer | null = null;
+  let backend: RenderBackend = 'webgl';
+  let tier: RenderTier;
+
+  if (webglAttempt) {
+    renderer = webglAttempt.renderer;
+    tier = webglAttempt.tier;
+    backend = 'webgl';
+  } else {
+    softRenderer = new StudioSoftware3DRenderer(assets, underClusters);
+    container.appendChild(softRenderer.domElement);
+    backend = 'software3d';
+    tier = {
+      name: 'מלא (תוכנתי)',
+      antialias: false,
+      shadows: true,
+      shadowSize: 2048,
+      power: 'default',
+      dprCap: MAX_PIXEL_RATIO,
+      precision: 'highp',
+    };
+    diagnostics.add(
+      'info',
+      `WebGL חסום בתצוגה המוטמעת — מנוע התלת-ממד החד פעיל (יחס פיקסלים ${Math.min(window.devicePixelRatio || 1, tier.dprCap).toFixed(1)}, צללי שמש אמיתיים)`,
+    );
+  }
+
   const scene = new THREE.Scene();
 
   let currentTheme: AtmosphereTheme = 'morning';
@@ -279,11 +368,9 @@ export function createSceneRig(container: HTMLElement): SceneRig {
   const horizonColor = new THREE.Color(initPreset.skyHorizon);
   scene.background = horizonColor;
 
-  // Linear horizon fog strictly past the island (radius ~34.2) so foreground stays crisp
   const fog = new THREE.Fog(initPreset.skyHorizon, 40, 82);
   scene.fog = fog;
 
-  // Full-screen GLSL sky dome from studio-sync (fills 100% of screen height with zero dark gaps)
   const skyGeo = new THREE.SphereGeometry(240, 24, 16);
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
@@ -321,7 +408,6 @@ export function createSceneRig(container: HTMLElement): SceneRig {
 
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 460);
 
-  // 3-Point Studio Lighting with true 2048x2048 soft shadows (Tier 0)
   const sunLight = new THREE.DirectionalLight(initPreset.sunColor, initPreset.sunInt);
   sunLight.position.set(...initPreset.sunPos);
   sunLight.castShadow = tier.shadows;
@@ -348,7 +434,6 @@ export function createSceneRig(container: HTMLElement): SceneRig {
   rimLight.position.set(-13, 10, -14);
   scene.add(rimLight);
 
-  // Dynamic theme lerp targets
   let goalPreset: ThemeLightPreset = initPreset;
   let curHemiInt = initPreset.hemiInt;
   let curSunInt = initPreset.sunInt;
@@ -362,8 +447,9 @@ export function createSceneRig(container: HTMLElement): SceneRig {
   const goalSunPos = new THREE.Vector3(...initPreset.sunPos);
   const goalRimCol = new THREE.Color(initPreset.rimColor);
   const goalCloudCol = new THREE.Color(initPreset.cloudColor);
+  const tmpSunDir = new THREE.Vector3().copy(sunLight.position).normalize();
 
-  // Drifting 3D voxel clouds (studio-sync ambient touch, outside raycasted blockGroup)
+  // Rear-sky drifting 3D voxel clouds (never cross in front of island underside)
   const cloudGeo = new THREE.BoxGeometry(1, 1, 1);
   const cloudMat = new THREE.MeshStandardMaterial({
     color: initPreset.cloudColor,
@@ -401,11 +487,22 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     puff.position.set(Math.sin(a) * r, y, Math.cos(a) * r);
     puff.rotation.y = a;
     cloudGroup.add(puff);
-    cloudItems.push({ puff, mat, baseAngle: a, radius: r, baseY: y, speed: spd, bobPhase: idx * 1.1 });
+    cloudItems.push({
+      puff,
+      mat,
+      baseAngle: a,
+      radius: r,
+      baseY: y,
+      scale: sc,
+      speed: spd,
+      bobPhase: idx * 1.1,
+      curAng: a,
+      curY: y,
+      curOpacity: 0,
+    });
   });
   scene.add(cloudGroup);
 
-  // Pool of up to 8 dynamic warm PointLights for lanterns and lit furnaces
   const pointLights: THREE.PointLight[] = [];
   for (let i = 0; i < 8; i++) {
     const pl = new THREE.PointLight(0xffb44a, 0, 8.5, 1.5);
@@ -415,7 +512,6 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     pointLights.push(pl);
   }
 
-  // Placement & milestone 3D golden sparkles (from studio-sync threeSceneCore.ts)
   const MAX_SPARKLES = 72;
   const sparkleGeo = new THREE.OctahedronGeometry(0.115, 0);
   const sparkleMat = new THREE.MeshBasicMaterial({
@@ -448,11 +544,11 @@ export function createSceneRig(container: HTMLElement): SceneRig {
         color: baseCol.clone().offsetHSL((Math.random() - 0.5) * 0.05, 0, Math.random() * 0.14),
         life: 1,
         maxLife: 0.52 + Math.random() * 0.36,
+        curScale: 0.8,
       });
     }
   };
 
-  // Subtle ambient floating dust motes (~40 particles)
   const MOTE_COUNT = 40;
   const moteBase = new Float32Array(MOTE_COUNT * 3);
   const motePos = new Float32Array(MOTE_COUNT * 3);
@@ -513,6 +609,11 @@ export function createSceneRig(container: HTMLElement): SceneRig {
   let lastHealthPush = 0;
   let contextLostFlag = false;
   const pixelBuf = new Uint8Array(4);
+  const softSparkleBuf: RenderSparkleItem[] = [];
+  const softCloudBuf: RenderCloudItem[] = [];
+
+  const activeCanvas = (): HTMLCanvasElement =>
+    renderer ? renderer.domElement : softRenderer!.domElement;
 
   const applyCamera = () => {
     if (!Number.isFinite(view.theta)) view.theta = START_THETA;
@@ -545,11 +646,32 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     goalSunPos.set(...goalPreset.sunPos);
     goalRimCol.setHex(goalPreset.rimColor);
     goalCloudCol.setHex(goalPreset.cloudColor);
-    renderer.shadowMap.needsUpdate = true;
-    diagnostics.add('info', `תאורת העולם הוחלפה ל«${theme === 'morning' ? 'בוקר טבעי' : theme === 'workshop' ? 'סדנת עץ חמה' : 'אובסידיאן שקט'}»`);
+    if (renderer) renderer.shadowMap.needsUpdate = true;
+    diagnostics.add(
+      'info',
+      `תאורת העולם הוחלפה ל«${theme === 'morning' ? 'בוקר טבעי' : theme === 'workshop' ? 'סדנת עץ חמה' : 'אובסידיאן שקט'}»`,
+    );
   };
 
   const verifyPixels = () => {
+    if (softRenderer) {
+      const res = softRenderer.verifyPixels();
+      if (res.pxW <= 0 || res.pxH <= 0) return;
+      pixelChecks++;
+      uniqueColors = res.uniqueColors;
+      lumaSpread = res.lumaSpread;
+      const ok = uniqueColors >= 6 && lumaSpread >= 12;
+      if (ok && !pixelVerified) {
+        diagnostics.add(
+          'info',
+          `אימות פיקסלים חי עבר: ${uniqueColors} גוונים · פיזור בהירות ${lumaSpread} (\u2066${res.pxW}×${res.pxH}\u2069)`,
+        );
+      }
+      pixelVerified = ok;
+      return;
+    }
+
+    if (!renderer) return;
     const gl = renderer.getContext();
     const w = gl.drawingBufferWidth;
     const h = gl.drawingBufferHeight;
@@ -579,7 +701,7 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     if (ok && !pixelVerified) {
       diagnostics.add(
         'info',
-        `אימות פיקסלים חי עבר: ${uniqueColors} גוונים · פיזור בהירות ${lumaSpread} (${w}×${h}px)`,
+        `אימות פיקסלים חי עבר: ${uniqueColors} גוונים · פיזור בהירות ${lumaSpread} (\u2066${w}×${h}\u2069)`,
       );
     }
     pixelVerified = ok;
@@ -589,15 +711,20 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     const now = performance.now();
     if (!force && now - lastHealthPush < 380) return;
     lastHealthPush = now;
-    const gl = renderer.getContext();
+    const pxW = renderer
+      ? renderer.getContext().drawingBufferWidth
+      : softRenderer?.domElement.width || 0;
+    const pxH = renderer
+      ? renderer.getContext().drawingBufferHeight
+      : softRenderer?.domElement.height || 0;
     diagnostics.reportStage({
       sceneLabel: 'מיני-מיינקראפט עברי',
-      mode: 'webgl',
+      mode: backend,
       tier: tier.name,
       cssW,
       cssH,
-      pxW: gl.drawingBufferWidth,
-      pxH: gl.drawingBufferHeight,
+      pxW,
+      pxH,
       dpr: lastDpr,
       fps,
       framesDrawn,
@@ -626,9 +753,14 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     cssW = w;
     cssH = h;
     lastDpr = pr;
-    renderer.setPixelRatio(pr);
-    renderer.setSize(w, h, false);
-    skyMat.uniforms.uScreenH.value = renderer.getContext().drawingBufferHeight || h * pr;
+    if (renderer) {
+      renderer.setPixelRatio(pr);
+      renderer.setSize(w, h, false);
+      skyMat.uniforms.uScreenH.value = renderer.getContext().drawingBufferHeight || h * pr;
+    } else if (softRenderer) {
+      softRenderer.setPixelRatio(pr);
+      softRenderer.setSize(w, h);
+    }
     camera.left = -w / 2;
     camera.right = w / 2;
     camera.top = h / 2;
@@ -668,21 +800,22 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     hemiLight.intensity = curHemiInt;
     sunLight.intensity = curSunInt;
     rimLight.intensity = curRimInt;
+    tmpSunDir.copy(sunLight.position).normalize();
 
     for (let i = 0; i < cloudItems.length; i++) {
       const ci = cloudItems[i];
       const ang = ci.baseAngle + timeSec * ci.speed;
-      ci.puff.position.set(
-        Math.sin(ang) * ci.radius,
-        ci.baseY + Math.sin(timeSec * 0.45 + ci.bobPhase) * 0.18,
-        Math.cos(ang) * ci.radius,
-      );
+      const y = ci.baseY + Math.sin(timeSec * 0.45 + ci.bobPhase) * 0.18;
+      ci.curAng = ang;
+      ci.curY = y;
+      ci.puff.position.set(Math.sin(ang) * ci.radius, y, Math.cos(ang) * ci.radius);
       ci.puff.rotation.y = ang;
       const cosDelta = Math.cos(ang - view.theta);
       const rearVis = THREE.MathUtils.smoothstep(-cosDelta, 0.05, 0.42);
+      ci.curOpacity = cloudMat.opacity * rearVis;
       ci.mat.color.copy(cloudMat.color);
-      ci.mat.opacity = cloudMat.opacity * rearVis;
-      ci.puff.visible = ci.mat.opacity > 0.02;
+      ci.mat.opacity = ci.curOpacity;
+      ci.puff.visible = ci.curOpacity > 0.02;
     }
 
     for (let i = sparkles.length - 1; i >= 0; i--) {
@@ -700,6 +833,7 @@ export function createSceneRig(container: HTMLElement): SceneRig {
       const sp = sparkles[i];
       const pulse = Math.sin(Math.PI * Math.max(0.02, Math.min(0.99, sp.life)));
       const sc = Math.max(0.02, pulse * (0.85 + 0.25 * Math.sin(timeSec * 14 + sp.phase)));
+      sp.curScale = sc;
       sparkleDummy.position.copy(sp.pos);
       sparkleDummy.rotation.set(timeSec * 2.4 + sp.phase, timeSec * 3.1 + sp.phase, 0);
       sparkleDummy.scale.set(sc, sc * 1.3, sc);
@@ -765,8 +899,53 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     }
   };
 
-  const renderScene = () => {
-    renderer.render(scene, camera);
+  const renderSoftwareFrame = (frameInput: FrameRenderInput) => {
+    if (!softRenderer) return;
+    softSparkleBuf.length = 0;
+    for (let i = 0; i < sparkles.length; i++) {
+      const sp = sparkles[i];
+      softSparkleBuf.push({
+        x: sp.pos.x,
+        y: sp.pos.y,
+        z: sp.pos.z,
+        scale: sp.curScale,
+        color: sp.color,
+      });
+    }
+    softCloudBuf.length = 0;
+    for (let i = 0; i < cloudItems.length; i++) {
+      const ci = cloudItems[i];
+      if (ci.curOpacity <= 0.02) continue;
+      softCloudBuf.push({
+        ang: ci.curAng,
+        radius: ci.radius,
+        y: ci.curY,
+        scale: ci.scale,
+        opacity: ci.curOpacity,
+      });
+    }
+    softRenderer.render(camera, view.target, {
+      ...frameInput,
+      sparkles: softSparkleBuf,
+      dustPositions: motePos,
+      skyTopColor,
+      horizonColor,
+      sunDir: tmpSunDir,
+      hemiInt: curHemiInt,
+      sunInt: curSunInt,
+      rimInt: curRimInt,
+      lanternBoost: curLanternBoost,
+      cloudColor: cloudMat.color,
+      clouds: softCloudBuf,
+    });
+  };
+
+  const renderScene = (frameInput?: FrameRenderInput) => {
+    if (renderer) {
+      renderer.render(scene, camera);
+    } else if (softRenderer && frameInput) {
+      renderSoftwareFrame(frameInput);
+    }
     framesDrawn++;
     fpsFrames++;
     if (framesDrawn >= nextVerifyAt) {
@@ -782,13 +961,14 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     pushHealth();
   };
 
-  const sampleColors = () => {
+  const sampleColors = (frameInput?: FrameRenderInput) => {
     if (!contextLostFlag && cssW >= 8 && cssH >= 8) {
-      renderer.render(scene, camera);
+      if (renderer) renderer.render(scene, camera);
+      else if (softRenderer && frameInput) renderSoftwareFrame(frameInput);
       verifyPixels();
       pushHealth(true);
     }
-    const c = renderer.domElement;
+    const c = activeCanvas();
     if (!c || c.width === 0 || c.height === 0) return { colors: 0, lumaSpread: 0, w: 0, h: 0 };
     const t = document.createElement('canvas');
     t.width = 96;
@@ -810,6 +990,7 @@ export function createSceneRig(container: HTMLElement): SceneRig {
   };
 
   const releaseContext = () => {
+    if (!renderer) return;
     try {
       renderer.getContext()?.getExtension?.('WEBGL_lose_context')?.loseContext();
     } catch {
@@ -828,17 +1009,21 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     sparkleInst.dispose();
     moteGeo.dispose();
     moteMat.dispose();
-    renderer.dispose();
+    renderer?.dispose();
+    softRenderer?.dispose();
     diagnostics.reportStage(null);
   };
 
   resize(initW, initH, true);
-  renderer.shadowMap.needsUpdate = true;
+  if (renderer) renderer.shadowMap.needsUpdate = true;
   pushHealth(true);
 
   return {
+    get backend() {
+      return backend;
+    },
     get canvas() {
-      return renderer.domElement;
+      return activeCanvas();
     },
     renderer,
     scene,
@@ -852,8 +1037,10 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     setTheme,
     getLanternBoost: () => curLanternBoost,
     getGpuConfig: () => ({
-      pixelRatio: renderer.getPixelRatio(),
-      preserveDrawingBuffer: Boolean(renderer.getContext()?.getContextAttributes()?.preserveDrawingBuffer),
+      pixelRatio: renderer ? renderer.getPixelRatio() : softRenderer!.getPixelRatio(),
+      preserveDrawingBuffer: renderer
+        ? Boolean(renderer.getContext()?.getContextAttributes()?.preserveDrawingBuffer)
+        : false,
       shadowMapSize: [sunLight.shadow.mapSize.x, sunLight.shadow.mapSize.y],
       shadows: tier.shadows,
       tier: tier.name,
@@ -868,10 +1055,10 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     renderScene,
     sampleColors,
     markTexturesNeedsUpdate: () => {
-      renderer.shadowMap.needsUpdate = true;
+      if (renderer) renderer.shadowMap.needsUpdate = true;
     },
     markShadowsDirty: () => {
-      renderer.shadowMap.needsUpdate = true;
+      if (renderer) renderer.shadowMap.needsUpdate = true;
     },
     setContextLostFlag: (lost: boolean) => {
       contextLostFlag = lost;

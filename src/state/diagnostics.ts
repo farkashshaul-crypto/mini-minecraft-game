@@ -26,7 +26,7 @@ export interface WebGLProbe {
 
 export interface StageHealth {
   sceneLabel: string;
-  mode: 'webgl' | 'blocked' | 'starting';
+  mode: 'webgl' | 'software3d' | 'blocked' | 'starting';
   tier: string;
   cssW: number;
   cssH: number;
@@ -181,8 +181,8 @@ class DiagnosticsCenter {
         gl1.getExtension('WEBGL_lose_context')?.loseContext();
         this.add('warn', 'זמין WebGL1 בלבד — עובד במנוע התלת-ממד התואם');
       } else {
-        this.probe.error = 'הדפדפן או התצוגה המקדימה חוסמים WebGL תלת-ממדי';
-        this.add('error', this.probe.error);
+        this.probe.error = 'WebGL חסום בתצוגה זו — מופעל מנוע תלת-ממד תוכנתי חד';
+        this.add('info', this.probe.error);
       }
     } catch (err) {
       this.probe.error = err instanceof Error ? err.message : String(err);
@@ -222,6 +222,13 @@ class DiagnosticsCenter {
 
   public lampWebGL(): { state: LampState; title: string; detail: string } {
     const s = this.stage ?? this.lastStage;
+    if (s && s.mode === 'software3d') {
+      return {
+        state: 'ok',
+        title: `תלת-ממד חי · רמת ${s.tier} · יחס ${s.dpr.toFixed(1)}`,
+        detail: 'צללי שמש וטקסטורות \u206664×64\u2069 פעילים בתצוגה המוטמעת · ל-WebGL2 חומרתי פתחו בדפדפן',
+      };
+    }
     if (!this.probe.webgl2 && !this.probe.webgl1) {
       return { state: 'bad', title: 'WebGL חסום', detail: this.probe.error || 'WebGL אינו זמין' };
     }

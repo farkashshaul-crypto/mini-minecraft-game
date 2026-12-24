@@ -885,6 +885,12 @@ export interface AssetHealthStatus {
 
 export interface AssetBank {
   materials: Record<BlockId | 'furnace_lit', THREE.Material | THREE.Material[]>;
+  faceCanvases: Record<
+    BlockId | 'furnace_lit',
+    [HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement]
+  >;
+  waterCanvas: HTMLCanvasElement;
+  isOpaqueBlock: (id: BlockId) => boolean;
   waterMat: THREE.MeshStandardMaterial;
   flowerGoldMat: THREE.MeshStandardMaterial;
   iconURL: Record<ItemId, string>;
@@ -1112,8 +1118,59 @@ export function createAssetBank(): AssetBank {
     flowerGoldMat.dispose();
   };
 
+  // Raw 64x64 face canvases matching Three.js BoxGeometry order: [+X, -X, +Y, -Y, +Z, -Z]
+  const same6 = (k: string): [HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement] => {
+    const c = texSets[k].colorCanvas;
+    return [c, c, c, c, c, c];
+  };
+  const face6 = (
+    side: string,
+    top: string,
+    bottom: string,
+    front?: string,
+  ): [HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement] => {
+    const s = texSets[side].colorCanvas;
+    const t = texSets[top].colorCanvas;
+    const b = texSets[bottom].colorCanvas;
+    const f = front ? texSets[front].colorCanvas : s;
+    return [s, s, t, b, f, s];
+  };
+
+  const faceCanvases: Record<
+    BlockId | 'furnace_lit',
+    [HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement, HTMLCanvasElement]
+  > = {
+    grass: face6('grass_side', 'grass_top', 'dirt'),
+    dirt: same6('dirt'),
+    stone: same6('stone'),
+    log: face6('log_side', 'log_top', 'log_top'),
+    leaves: same6('leaves'),
+    coal_ore: same6('coal_ore'),
+    iron_ore: same6('iron_ore'),
+    sand: same6('sand'),
+    planks: same6('planks'),
+    glass: same6('glass'),
+    lantern: same6('lantern'),
+    table: face6('table_side', 'table_top', 'planks'),
+    furnace: face6('furnace_side', 'furnace_side', 'furnace_side', 'furnace_front'),
+    furnace_lit: face6('furnace_side', 'furnace_side', 'furnace_side', 'furnace_front_lit'),
+    door: [
+      texSets.door_side.colorCanvas,
+      texSets.door_side.colorCanvas,
+      texSets.door_side.colorCanvas,
+      texSets.door_side.colorCanvas,
+      texSets.door_front.colorCanvas,
+      texSets.door_front.colorCanvas,
+    ],
+  };
+
+  const isOpaqueBlock = (id: BlockId): boolean => id !== 'glass' && id !== 'leaves';
+
   return {
     materials,
+    faceCanvases,
+    waterCanvas: texSets.water.colorCanvas,
+    isOpaqueBlock,
     waterMat,
     flowerGoldMat,
     iconURL,
@@ -1123,3 +1180,4 @@ export function createAssetBank(): AssetBank {
     dispose,
   };
 }
+
