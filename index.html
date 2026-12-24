@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <meta name="description" content="מיני-מיינקראפט עברי — משחק קוביות תלת-ממדי רגוע ומלוטש למסך מגע של אייפד מיני, עם חציבה, בנייה, שולחן יצירה ותנור." />
-  <meta name="theme-color" content="#6cb6ea" />
+  <meta name="theme-color" content="#56aef2" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="מיני-מיינקראפט" />
@@ -36,27 +36,92 @@
     <div id="ui">
       <div id="float-layer" aria-hidden="true"></div>
 
-      <div class="top-left">
-        <button id="btn-mute" class="icon-pill" type="button" aria-label="השתקת שמע"></button>
-        <button id="btn-new-world" class="icon-pill" type="button" aria-label="עולם חדש" title="עולם חדש"></button>
-        <button id="btn-fullscreen" class="icon-pill" type="button" aria-label="מסך מלא" title="מסך מלא"></button>
+      <!-- טבעת התקדמות לחציבה ממושכת במגע -->
+      <div id="mine-ring" hidden aria-hidden="true">
+        <svg viewBox="0 0 74 74" width="74" height="74">
+          <circle class="mr-track" cx="37" cy="37" r="30" />
+          <circle id="mine-ring-arc" class="mr-arc" cx="37" cy="37" r="30" />
+        </svg>
+        <span id="mine-ring-label"></span>
       </div>
+
+      <!-- סרגל עליון נקי: משימה חיה + כפתורי בקרה ושמע -->
+      <header class="top-hud">
+        <div id="quest-bar" class="quest-bar" role="status" aria-live="polite">
+          <span id="quest-step" class="quest-step">שלב 1/7</span>
+          <div class="quest-copy">
+            <span id="quest-title" class="quest-title">חצבו גזע אלון מהעץ באי</span>
+            <span id="quest-why" class="quest-why">כדי להכין קרשי עץ ראשונים ולבנות שולחן יצירה</span>
+          </div>
+        </div>
+
+        <div class="top-left">
+          <button id="btn-health" class="health-pill" type="button" aria-expanded="false" aria-controls="cp-panel" aria-label="בקרה ובריאות מערכת">
+            <span class="cp-toggle-dot warn" id="cp-toggle-dot" aria-hidden="true"></span>
+            <span class="hp-tx">בקרה</span>
+          </button>
+          <button id="btn-mute" class="icon-pill" type="button" aria-label="השתקת שמע"></button>
+          <button id="btn-music" class="icon-pill" type="button" aria-pressed="false" aria-label="מוזיקת רקע רגועה" title="מוזיקת רקע"></button>
+          <button id="btn-new-world" class="icon-pill" type="button" aria-label="עולם חדש" title="עולם חדש"></button>
+        </div>
+      </header>
 
       <button id="peel-badge" type="button" hidden>שכבה −1 · הצג הכל</button>
 
       <div id="toast" role="status" aria-live="polite"></div>
 
-      <!-- שולחן יצירה 3×3 -->
+      <!-- לוח בקרה ובריאות מערכת (4 נורות + תאורת אולפן) -->
+      <aside id="cp-panel" class="cp-panel" hidden role="dialog" aria-label="לוח בקרה ובריאות מערכת">
+        <div class="cp-head">
+          <h2>בקרה ובריאות מערכת</h2>
+          <button id="cp-close" class="cp-close" type="button" aria-label="סגירת לוח בקרה">✕</button>
+        </div>
+
+        <div id="cp-summary" class="cp-summary needs-care">בודק את 4 הנורות…</div>
+
+        <div id="cp-lamps" class="cp-lamps"></div>
+
+        <section class="cp-section" aria-label="תאורת עולם">
+          <h3>תאורת עולם חיה</h3>
+          <div class="cp-theme-row">
+            <button type="button" class="cp-theme-btn" data-theme-pick="morning" aria-pressed="true">בוקר טבעי</button>
+            <button type="button" class="cp-theme-btn" data-theme-pick="workshop" aria-pressed="false">סדנת עץ</button>
+            <button type="button" class="cp-theme-btn" data-theme-pick="obsidian" aria-pressed="false">אובסידיאן</button>
+          </div>
+        </section>
+
+        <section class="cp-section" aria-label="יומן אבחון">
+          <div class="cp-log-head">
+            <h3>יומן חי</h3>
+            <div class="cp-actions">
+              <button id="cp-copy-report" class="cp-btn-sm" type="button">העתק דוח</button>
+              <button id="cp-clear-log" class="cp-btn-sm" type="button">נקה</button>
+            </div>
+          </div>
+          <div id="cp-log" class="cp-log"></div>
+        </section>
+
+        <div id="cp-manual-copy" class="cp-manual-copy" hidden>
+          <textarea id="cp-manual-text" readonly rows="5" aria-label="דוח בריאות להעתקה ידנית"></textarea>
+          <button id="cp-manual-close" class="cp-btn-sm" type="button">סגור</button>
+        </div>
+      </aside>
+
+      <!-- יצירה אישית 2×2 או שולחן יצירה 3×3 -->
       <div id="craft-modal" class="modal-wrap" hidden>
-        <div class="modal-card craft-card" role="dialog" aria-label="שולחן יצירה">
+        <div class="modal-card craft-card" role="dialog" aria-label="יצירה">
           <div class="craft-main">
             <div class="modal-head">
-              <h2>שולחן יצירה</h2>
+              <h2 id="craft-title">יצירה אישית (2×2)</h2>
               <div class="head-actions">
                 <button id="btn-table-pickup" class="btn-sub" type="button" hidden>פרק שולחן</button>
                 <button id="btn-craft-clear" class="btn-sub" type="button">נקה</button>
                 <button id="btn-craft-close" class="btn-close" type="button" aria-label="סגירה">✕</button>
               </div>
+            </div>
+
+            <div id="craft-tier-banner" class="craft-tier-banner" hidden>
+              כדי לפתוח רשת 3×3 למכושים ותנור — צרו «שולחן יצירה» מ-4 קרשים והניחו אותו על האי.
             </div>
 
             <div class="craft-stage">
@@ -129,7 +194,7 @@
         <div class="keys">
           <button class="key k-std" id="btn-mine" type="button" data-mode="mine"><span class="ic"></span><span class="tx">חציבה</span></button>
           <button class="key k-std" id="btn-place" type="button" data-mode="place"><span class="ic"></span><span class="tx">הנחה</span></button>
-          <button class="key k-wide" id="btn-craft" type="button"><span class="ic"></span><span class="tx">שולחן יצירה</span></button>
+          <button class="key k-wide" id="btn-craft" type="button"><span class="ic"></span><span class="tx">יצירה 2×2</span></button>
           <button class="key k-std" id="btn-furnace" type="button"><span class="ic"></span><span class="tx">תנור</span><span class="ember-dot" aria-hidden="true"></span></button>
           <button class="key k-wide" id="btn-peel" type="button"><span class="ic"></span><span class="tx">קילוף שכבה</span></button>
           <button class="key k-std" id="btn-rotl" type="button" aria-label="סיבוב שמאלה"><span class="ic"></span><span class="tx">סיבוב ↺</span></button>

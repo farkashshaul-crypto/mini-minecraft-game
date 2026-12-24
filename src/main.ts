@@ -3,11 +3,11 @@ installGlobalDiagnostics();
 
 import './style.css';
 import * as THREE from 'three';
-import type { BlockId, FurnaceState, GameMode, ItemId, WorldCell } from './types.ts';
+import type { AtmosphereTheme, BlockId, FurnaceState, GameMode, ItemId, WorldCell } from './types.ts';
 import { BLOCK_IDS, ITEMS, getPickaxeTier, requiredPickaxeName } from './data/items.ts';
 import { RECIPES } from './data/recipes.ts';
+import { diagnostics } from './state/diagnostics.ts';
 import { createAssetBank } from './engine/textures.ts';
-import type { CanvasRenderState, RenderChipItem } from './engine/canvas3d.ts';
 import {
   MAX_POLAR,
   MAX_ZOOM,
@@ -17,8 +17,10 @@ import {
 } from './engine/scene.ts';
 import { GameAudio } from './engine/audio.ts';
 import {
+  FLOWER_SPOTS,
   ISLAND_MAX_H,
   ISLAND_SIZE,
+  WATER_CASCADE_SEGMENTS,
   coordKey,
   generateStarterIsland,
   generateUndersideClusters,
@@ -30,6 +32,11 @@ import { clearGameState, emptyFurnaceState, getStorageMode, loadGameState, saveG
 import { createHud } from './ui/hud.ts';
 import { createCraftingUI } from './ui/crafting.ts';
 import { createFurnaceUI } from './ui/furnace.ts';
+import { createQuestBar } from './ui/quest.ts';
+import { createHealthPanel } from './ui/healthPanel.ts';
+
+const LIVE_URL = 'https://farkashshaul-crypto.github.io/mini-minecraft-game/';
+const DRAG_THRESHOLD_PX = 14;
 
 interface SpringAnim {
   key: string;
@@ -52,6 +59,19 @@ interface PickHit {
   type: BlockId;
   normal: THREE.Vector3;
   worldPoint: THREE.Vector3;
+}
+
+interface MineHoldState {
+  pointerId: number;
+  key: string;
+  type: BlockId;
+  normal: THREE.Vector3;
+  x: number;
+  y: number;
+  elapsed: number;
+  duration: number;
+  ticked: boolean;
+  isWorkstation: boolean;
 }
 
 function springScale(t: number): number {
@@ -79,34 +99,47 @@ function boot(): void {
     return;
   }
 
-  const showFatalFallback = (message: string, err?: unknown) => {
+  diagnostics.boot();
+  const audio = new GameAudio();
+  diagnostics.setAudioStatusProvider(() => audio.getStatus());
+
+  const showWebGLBlockedCard = (reason: string, err?: unknown) => {
     fallbackEl.innerHTML = '';
-    const msg = document.createElement('div');
-    msg.textContent = message;
+    const title = document.createElement('div');
+    title.textContent = 'תצוגת התלת-ממד אינה זמינה בתצוגה זו';
+    const detail = document.createElement('div');
+    detail.className = 'fb-detail';
+    detail.textContent =
+      'כדי לשחק במיני-מיינקראפט עברי בחדות מלאה עם שמש וצללים אמיתיים, פתחו את המשחק ישירות בכרום או ספארי.';
+    const openLink = document.createElement('a');
+    openLink.className = 'fb-link';
+    openLink.href = LIVE_URL;
+    openLink.target = '_blank';
+    openLink.rel = 'noopener';
+    openLink.textContent = 'פתיחת המשחק בדפדפן';
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.textContent = 'רענון תצוגה';
     retryBtn.addEventListener('click', () => window.location.reload());
-    fallbackEl.appendChild(msg);
+    fallbackEl.appendChild(title);
+    fallbackEl.appendChild(detail);
+    fallbackEl.appendChild(openLink);
     fallbackEl.appendChild(retryBtn);
     fallbackEl.hidden = false;
-    if (err !== undefined) {
-      reportDiagnosticError(err, 'שגיאת מנוע תלת-ממד');
-    }
+    reportDiagnosticError(err ?? reason, 'נדרש תלת-ממד חי');
   };
 
   const assets = createAssetBank();
+  diagnostics.reportAssets(assets.getHealthStatus());
   const underClusters = generateUndersideClusters();
 
   let rig: ReturnType<typeof createSceneRig>;
   try {
-    rig = createSceneRig(sceneWrap, assets, underClusters);
+    rig = createSceneRig(sceneWrap);
   } catch (err) {
-    showFatalFallback('הדפדפן לא הצליח להפעיל תצוגת תלת-ממד. נסו לרענן או לפתוח בכרום/ספארי מעודכנים.', err);
+    showWebGLBlockedCard(err instanceof Error ? err.message : String(err), err);
     return;
   }
-
-  const audio = new GameAudio();
 
   // ------- Game State -------
   const world = new Map<string, WorldCell>();
@@ -122,12 +155,10 @@ function boot(): void {
   let userAdjustedZoom = false;
   let springs: SpringAnim[] = [];
   let flashTimer = 0;
-  let flashKey: string | null = null;
   let hoverKey: string | null = null;
-  let highlightKey: string | null = null;
-  let highlightNormal: THREE.Vector3 | null = null;
   let highlightOpacity = 0.24;
   let lastCrackleAt = 0;
+  let mineHold: MineHoldState | null = null;
 
   const persist = () => {
     saveGameState({
@@ -141,7 +172,7 @@ function boot(): void {
     });
   };
 
-  // ------- Block Meshes & Organic Tapered Underside -------
+  // ------- Block Meshes & studio-sync Organic Details -------
   const blockGeo = new THREE.BoxGeometry(1, 1, 1);
   const blockGroup = new THREE.Group();
   rig.scene.add(blockGroup);
@@ -164,12 +195,11 @@ function boot(): void {
     blockGroup.add(m);
   }
 
-  // Organic non-raycasted tapered voxel underside
+  // Tapered organic voxel underside (non-raycasted)
   const underGroup = new THREE.Group();
   const underGeo = new THREE.BoxGeometry(1, 1, 1);
   for (const c of underClusters) {
-    const mat = assets.materials[c.kind];
-    const m = new THREE.Mesh(underGeo, mat);
+    const m = new THREE.Mesh(underGeo, assets.materials[c.kind]);
     m.position.set(c.x, c.y, c.z);
     m.scale.set(c.sx, c.sy, c.sz);
     m.receiveShadow = true;
@@ -177,6 +207,39 @@ function boot(): void {
     underGroup.add(m);
   }
   rig.scene.add(underGroup);
+
+  // Animated crystal spring pool + cliffside waterfall (studio-sync signature detail)
+  const waterGroup = new THREE.Group();
+  const waterGeo = new THREE.BoxGeometry(1, 1, 1);
+  for (const seg of WATER_CASCADE_SEGMENTS) {
+    const wm = new THREE.Mesh(waterGeo, assets.waterMat);
+    wm.position.set(seg.x, seg.y, seg.z);
+    wm.scale.set(seg.sx, seg.sy, seg.sz);
+    wm.receiveShadow = true;
+    waterGroup.add(wm);
+  }
+  rig.scene.add(waterGroup);
+
+  // Meadow wildflowers resting on starter grass tiles (auto-hide when mined or covered)
+  const flowerEntries: Array<{ coord: [number, number, number]; group: THREE.Group }> = [];
+  const stemMat = new THREE.MeshStandardMaterial({ color: 0x3f8f34, roughness: 0.9, metalness: 0 });
+  const stemGeo = new THREE.BoxGeometry(0.08, 0.28, 0.08);
+  const headGeo = new THREE.BoxGeometry(0.24, 0.14, 0.24);
+  const flowerGroup = new THREE.Group();
+  for (const [fx, fy, fz] of FLOWER_SPOTS) {
+    const [wx, wy, wz] = toWorldPos(fx, fy, fz);
+    const fg = new THREE.Group();
+    fg.position.set(wx, wy + 0.5, wz);
+    const stem = new THREE.Mesh(stemGeo, stemMat);
+    stem.position.y = 0.14;
+    const head = new THREE.Mesh(headGeo, assets.flowerGoldMat);
+    head.position.y = 0.31;
+    head.castShadow = true;
+    fg.add(stem, head);
+    flowerGroup.add(fg);
+    flowerEntries.push({ coord: [fx, fy, fz], group: fg });
+  }
+  rig.scene.add(flowerGroup);
 
   // Layer peel horizontal slice frame indicator
   const peelFrameGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(ISLAND_SIZE + 0.16, 0.04, ISLAND_SIZE + 0.16));
@@ -246,9 +309,7 @@ function boot(): void {
     return top;
   };
 
-  const getMaxPeel = (): number => {
-    return Math.max(0, getTopOccupiedY() - 1);
-  };
+  const getMaxPeel = (): number => Math.max(0, getTopOccupiedY() - 1);
 
   const getCutoffY = (): number => {
     if (peelLevel <= 0) return ISLAND_MAX_H;
@@ -275,7 +336,6 @@ function boot(): void {
       const m = meshes[mk];
       const [wx, wy, wz] = toWorldPos(gx, gy, gz);
 
-      // Check spring animation scale
       const sp = springs.find((s) => s.key === key);
       const sc = sp ? springScale(sp.elapsed / sp.duration) : 1;
 
@@ -300,6 +360,15 @@ function boot(): void {
       meshes[mk].instanceMatrix.needsUpdate = true;
       meshes[mk].computeBoundingSphere();
     }
+
+    for (const f of flowerEntries) {
+      const [fx, fy, fz] = f.coord;
+      const baseCell = world.get(coordKey(fx, fy, fz));
+      const aboveCell = world.get(coordKey(fx, fy + 1, fz));
+      f.group.visible = Boolean(baseCell && baseCell.type === 'grass' && !aboveCell && fy <= cutoffY);
+    }
+
+    waterGroup.visible = cutoffY >= 3;
 
     if (peelLevel > 0) {
       const [, wy] = toWorldPos(0, cutoffY, 0);
@@ -378,8 +447,6 @@ function boot(): void {
     );
     hlFace.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
     hlFace.visible = true;
-    highlightKey = key;
-    highlightNormal = normal.clone();
   };
 
   const flashBlock = (key: string, normal?: THREE.Vector3) => {
@@ -388,7 +455,6 @@ function boot(): void {
     flashCube.position.set(wx, wy, wz);
     flashCube.visible = true;
     flashTimer = 0.16;
-    flashKey = key;
     if (normal) showSelectionOutline(key, normal);
   };
 
@@ -398,6 +464,37 @@ function boot(): void {
       if (cell.type === type) n++;
     });
     return n;
+  };
+
+  const hasPlacedTable = (): boolean => countWorldBlocksOfType('table') > 0;
+
+  const hasFurnaceAccess = (): boolean =>
+    craftedFurnace || (inv.furnace ?? 0) > 0 || countWorldBlocksOfType('furnace') > 0;
+
+  const questBar = createQuestBar();
+
+  const refreshProgressionUI = () => {
+    const tableOnIsland = hasPlacedTable();
+    hud.setCraftLabel(tableOnIsland);
+    questBar.update({
+      inv,
+      hasPlacedTable: tableOnIsland,
+      hasFurnaceAccess: hasFurnaceAccess(),
+    });
+  };
+
+  const highlightFirstLog = () => {
+    const preferred = coordKey(0, 4, 2);
+    if (world.has(preferred) && world.get(preferred)!.type === 'log') {
+      flashBlock(preferred, new THREE.Vector3(0, 1, 0));
+      return;
+    }
+    for (const [k, cell] of world) {
+      if (cell.type === 'log') {
+        flashBlock(k, new THREE.Vector3(0, 1, 0));
+        return;
+      }
+    }
   };
 
   const pickupFirstPlacedBlock = (type: BlockId): boolean => {
@@ -415,17 +512,15 @@ function boot(): void {
     return false;
   };
 
-  const hasFurnaceAccess = (): boolean => {
-    return craftedFurnace || (inv.furnace ?? 0) > 0 || countWorldBlocksOfType('furnace') > 0;
-  };
-
   const checkRecipeUnlocks = (notify: boolean) => {
+    const tableOnIsland = hasPlacedTable();
     for (const r of RECIPES) {
+      if (r.tier === 3 && !tableOnIsland) continue;
       if (unlocked.has(r.id)) continue;
       if (crafting.canCraftRecipe(r, true)) {
         unlocked.add(r.id);
         if (notify) {
-          audio.play('unlock');
+          audio.chimeUnlock();
           hud.showToast(`📗 מתכון חדש נפתח: ${ITEMS[r.out].he}`, 'unlock');
         }
       }
@@ -448,6 +543,7 @@ function boot(): void {
       checkRecipeUnlocks(true);
     }
     hud.renderHotbar(inv, selected);
+    refreshProgressionUI();
     if (crafting.isOpen()) crafting.render();
     if (furnace.isOpen()) furnace.render();
     persist();
@@ -463,7 +559,6 @@ function boot(): void {
   };
 
   const computeFacingRot = (): 0 | 1 | 2 | 3 => {
-    // Orient placed doors, furnaces, and tables toward the camera
     const dx = rig.camera.position.x - rig.view.target.x;
     const dz = rig.camera.position.z - rig.view.target.z;
     if (Math.abs(dx) > Math.abs(dz)) {
@@ -492,7 +587,6 @@ function boot(): void {
       if (!key) continue;
       const cell = world.get(key);
       if (!cell) continue;
-      // Rotate local box normal by instance Y rotation
       const n = h.face.normal.clone();
       if (cell.rot !== 0) {
         n.applyAxisAngle(tmpAxisY, cell.rot * (Math.PI / 2));
@@ -503,27 +597,61 @@ function boot(): void {
     return null;
   };
 
+  const getMineDuration = (type: BlockId): number => {
+    if (type === 'table' || type === 'furnace') return 0.65;
+    if (type === 'log' || type === 'planks' || type === 'door') return 0.48;
+    if (type === 'stone' || type === 'coal_ore' || type === 'iron_ore') {
+      const tier = getPickaxeTier(inv);
+      if (tier >= 3) return 0.34;
+      if (tier === 2) return 0.46;
+      return 0.62;
+    }
+    return 0.38;
+  };
+
+  const cancelMineHold = () => {
+    mineHold = null;
+    hud.setMineRing(false);
+  };
+
   // ------- UI Controllers -------
+  let healthPanel!: ReturnType<typeof createHealthPanel>;
+
   const hud = createHud(assets.iconURL, {
     onMode: (m) => {
       audio.unlock();
       mode = m;
+      cancelMineHold();
       hud.setMode(m);
       audio.play('click');
     },
     onToggleCraft: () => {
       audio.unlock();
+      if (crafting.isOpen()) {
+        crafting.close();
+        return;
+      }
+      if (!hasPlacedTable() && Object.keys(inv).length === 0) {
+        audio.play('deny');
+        questBar.pulse();
+        highlightFirstLog();
+        hud.showToast('חצבו תחילה גזע אלון מהעץ באי כדי להתחיל ביצירה', 'warn');
+        return;
+      }
       if (furnace.isOpen()) furnace.close();
-      crafting.toggle();
+      if (healthPanel?.isOpen()) healthPanel.close();
+      crafting.open();
     },
     onToggleFurnace: () => {
       audio.unlock();
       if (!hasFurnaceAccess()) {
         audio.play('deny');
+        questBar.pulse();
         hud.showToast('צרו תחילה תנור מ-8 בלוקי אבן בשולחן היצירה 🔥', 'warn');
         return;
       }
       if (crafting.isOpen()) crafting.close();
+      if (healthPanel?.isOpen()) healthPanel.close();
       if (furnace.isOpen()) furnace.close();
       else furnace.open();
     },
@@ -565,6 +693,7 @@ function boot(): void {
       hud.renderHotbar(inv, selected);
       if (ITEMS[id].block && mode !== 'place') {
         mode = 'place';
+        cancelMineHold();
         hud.setMode('place');
       }
       persist();
@@ -579,6 +708,13 @@ function boot(): void {
       }
       persist();
     },
+    onToggleMusic: () => {
+      const playing = audio.toggleMusic();
+      hud.setMusicPlaying(playing);
+      hud.setMuted(audio.isMuted());
+      hud.showToast(playing ? 'מוזיקת קלימבה רגועה הופעלה' : 'מוזיקת הרקע כובתה', 'info');
+      persist();
+    },
     onConfirmNewWorld: () => {
       audio.unlock();
       resetToNewWorld();
@@ -587,16 +723,51 @@ function boot(): void {
     },
   });
 
+  healthPanel = createHealthPanel({
+    getTheme: () => rig.getTheme(),
+    onThemeChange: (theme: AtmosphereTheme) => {
+      rig.setTheme(theme);
+      audio.setAtmosphere(theme);
+    },
+    onToast: (msg, tone) => hud.showToast(msg, tone),
+    onClickSound: () => {
+      audio.unlock();
+      audio.play('click');
+    },
+  });
+
   const crafting = createCraftingUI(assets.iconURL, {
     getInv: () => inv,
     setInvDelta: (id, delta) => changeInv(id, delta, delta < 0),
-    hasPlacedTable: () => countWorldBlocksOfType('table') > 0,
+    hasPlacedTable,
     onPickupPlacedTable: () => pickupFirstPlacedBlock('table'),
     onCrafted: (item, amount, recipeId) => {
       if (recipeId === 'furnace') {
         craftedFurnace = true;
       }
       changeInv(item, amount);
+      if (recipeId === 'table') {
+        selected = 'table';
+        mode = 'place';
+        hud.setMode('place');
+        hud.renderHotbar(inv, selected);
+        crafting.close();
+        audio.chimeUnlock();
+        hud.showToast('הניחו את שולחן היצירה על האי כדי לפתוח רשת 3×3!', 'unlock');
+      } else if (recipeId === 'furnace') {
+        selected = 'furnace';
+        mode = 'place';
+        hud.setMode('place');
+        hud.renderHotbar(inv, selected);
+        crafting.close();
+        audio.chimeUnlock();
+        hud.showToast('הניחו את התנור על האי כדי להתחיל התכת ברזל וזכוכית!', 'unlock');
+      } else if (recipeId === 'wpick' || recipeId === 'spick' || recipeId === 'ipick') {
+        mode = 'mine';
+        hud.setMode('mine');
+        audio.chimeUnlock();
+      }
+      refreshProgressionUI();
       persist();
     },
     onSound: (kind) => audio.play(kind),
@@ -613,6 +784,7 @@ function boot(): void {
     onStateChanged: () => {
       worldDirty = true;
       hud.setFurnaceActive(furnaceState.active);
+      refreshProgressionUI();
       persist();
     },
     onSound: (kind) => audio.play(kind),
@@ -622,6 +794,7 @@ function boot(): void {
 
   const resetToNewWorld = () => {
     clearGameState();
+    cancelMineHold();
     crafting.clearGridToInv();
     crafting.close();
     furnace.close();
@@ -641,6 +814,7 @@ function boot(): void {
     hud.setPeelLevel(0);
     hud.setFurnaceActive(false);
     hud.renderHotbar(inv, selected);
+    refreshProgressionUI();
     userAdjustedZoom = false;
     rig.resetView(sceneWrap.clientWidth, sceneWrap.clientHeight);
     worldDirty = true;
@@ -648,6 +822,32 @@ function boot(): void {
   };
 
   // ------- World Interaction -------
+  const executeMineBlock = (key: string, normal: THREE.Vector3) => {
+    const cell = world.get(key);
+    if (!cell) return;
+    const def = ITEMS[cell.type];
+    const need = def.need ?? 0;
+    if (getPickaxeTier(inv) < need) {
+      audio.play('deny');
+      flashBlock(key, normal);
+      hud.showToast(`צריך ${requiredPickaxeName(need as 1 | 2)} כדי לחצוב ${def.he}`, 'warn');
+      return;
+    }
+
+    const [gx, gy, gz] = parseCoordKey(key);
+    world.delete(key);
+    worldDirty = true;
+    const wp = toWorldPos(gx, gy, gz);
+    spawnChips(wp, cell.type);
+    flashBlock(key);
+    audio.play(def.snd);
+
+    const dropId: ItemId = def.drop ?? cell.type;
+    const scr = projectToScreen(wp[0], wp[1] + 0.5, wp[2]);
+    hud.spawnPickup(scr.x, scr.y, dropId, 1);
+    changeInv(dropId, 1);
+  };
+
   const handleTapOnCanvas = (clientX: number, clientY: number) => {
     audio.unlock();
     const hit = pickAt(clientX, clientY);
@@ -657,39 +857,20 @@ function boot(): void {
     const cell = world.get(hit.key);
     if (!cell) return;
 
-    // Tapping a placed crafting table or furnace directly opens it in mine/place if not sneaking
     if (mode === 'mine') {
       if (cell.type === 'table') {
         if (furnace.isOpen()) furnace.close();
+        if (healthPanel.isOpen()) healthPanel.close();
         crafting.open();
         return;
       }
       if (cell.type === 'furnace') {
         if (crafting.isOpen()) crafting.close();
+        if (healthPanel.isOpen()) healthPanel.close();
         furnace.open();
         return;
       }
-
-      const def = ITEMS[cell.type];
-      const need = def.need ?? 0;
-      if (getPickaxeTier(inv) < need) {
-        audio.play('deny');
-        flashBlock(hit.key, hit.normal);
-        hud.showToast(`צריך ${requiredPickaxeName(need as 1 | 2)} כדי לחצוב ${def.he}`, 'warn');
-        return;
-      }
-
-      world.delete(hit.key);
-      worldDirty = true;
-      const wp = toWorldPos(gx, gy, gz);
-      spawnChips(wp, cell.type);
-      flashBlock(hit.key);
-      audio.play(def.snd);
-
-      const dropId: ItemId = def.drop ?? cell.type;
-      const scr = projectToScreen(wp[0], wp[1] + 0.5, wp[2]);
-      hud.spawnPickup(scr.x, scr.y, dropId, 1);
-      changeInv(dropId, 1);
+      executeMineBlock(hit.key, hit.normal);
       return;
     }
 
@@ -725,34 +906,56 @@ function boot(): void {
     audio.play('place');
     audio.play(selDef.snd);
     flashBlock(newKey, hit.normal);
+
+    const wp = toWorldPos(nx, ny, nz);
+    if (placeType === 'table' || placeType === 'furnace') {
+      rig.spawnSparkle(new THREE.Vector3(wp[0], wp[1] + 0.45, wp[2]), placeType === 'table' ? 0xffe08a : 0xffb156, 18);
+      audio.chimeUnlock();
+      if (placeType === 'table') {
+        hud.showToast('שולחן היצירה הונח! הקישו עליו לפתיחת יצירה 3×3', 'unlock');
+      } else {
+        hud.showToast('התנור הונח! הקישו עליו להתכת ברזל וזכוכית', 'unlock');
+      }
+    } else if (placeType === 'lantern') {
+      rig.spawnSparkle(new THREE.Vector3(wp[0], wp[1] + 0.4, wp[2]), 0xffe7a8, 12);
+    }
+
     if (peelLevel > 0 && ny > getCutoffY()) {
       peelLevel = 0;
       hud.setPeelLevel(0);
     }
     changeInv(placeType, -1);
+    if (placeType === 'table') {
+      checkRecipeUnlocks(true);
+    }
   };
 
-  // ------- Touch & Mouse Camera Controls (Bulletproof iPad mini Safari / Chrome) -------
-  let canvas = rig.canvas;
+  // ------- Touch & Mouse Camera Controls (Natural Hold-to-Mine + Zero 650ms Timeout) -------
+  const canvas = rig.canvas;
   interface PtrState {
     x: number;
     y: number;
     sx: number;
     sy: number;
-    t: number;
     lastSeen: number;
     btn: number;
     pointerType: string;
   }
   const ptrs = new Map<number, PtrState>();
-  let gesture: { pinch: boolean; moved: boolean; d: number; mx: number; my: number } | null = null;
-  let contextLossFallbackTimer: number | null = null;
+  let gesture: {
+    pinch: boolean;
+    moved: boolean;
+    actionDone: boolean;
+    d: number;
+    mx: number;
+    my: number;
+  } | null = null;
 
   const safeSetPointerCapture = (pointerId: number) => {
     try {
       canvas.setPointerCapture?.(pointerId);
     } catch {
-      // Safari / Chrome on iPadOS may throw NotFoundError or InvalidStateError on multi-touch pointer capture
+      // Ignore WebKit multi-touch pointer capture quirks
     }
   };
 
@@ -762,13 +965,13 @@ function boot(): void {
         canvas.releasePointerCapture?.(pointerId);
       }
     } catch {
-      // Ignore pointer capture release errors on iPadOS WebKit
+      // Ignore
     }
   };
 
   const pruneStaleTouchPointers = (now: number) => {
     for (const [id, st] of ptrs) {
-      if (st.pointerType === 'touch' && now - st.lastSeen > 3000) {
+      if (st.pointerType === 'touch' && now - st.lastSeen > 4000) {
         ptrs.delete(id);
       }
     }
@@ -809,7 +1012,6 @@ function boot(): void {
         y: e.clientY,
         sx: e.clientX,
         sy: e.clientY,
-        t: now,
         lastSeen: now,
         btn: e.button,
         pointerType: e.pointerType || 'touch',
@@ -818,14 +1020,57 @@ function boot(): void {
       safeSetPointerCapture(e.pointerId);
 
       if (ptrs.size >= 2) {
+        cancelMineHold();
         const ps = pinchStats();
-        gesture = { pinch: true, moved: true, d: ps.d, mx: ps.mx, my: ps.my };
-      } else {
-        gesture = { pinch: false, moved: false, d: 0, mx: 0, my: 0 };
+        gesture = { pinch: true, moved: true, actionDone: false, d: ps.d, mx: ps.mx, my: ps.my };
+        return;
+      }
+
+      gesture = { pinch: false, moved: false, actionDone: false, d: 0, mx: 0, my: 0 };
+
+      // Begin natural hold-to-mine ring on mine mode (no 650ms cancellation!)
+      if (
+        mode === 'mine' &&
+        e.button !== 2 &&
+        !crafting.isOpen() &&
+        !furnace.isOpen() &&
+        !healthPanel.isOpen()
+      ) {
+        const hit = pickAt(e.clientX, e.clientY);
+        if (hit) {
+          const def = ITEMS[hit.type];
+          const isWorkstation = hit.type === 'table' || hit.type === 'furnace';
+          const need = def.need ?? 0;
+          if (isWorkstation || getPickaxeTier(inv) >= need) {
+            mineHold = {
+              pointerId: e.pointerId,
+              key: hit.key,
+              type: hit.type,
+              normal: hit.normal.clone(),
+              x: e.clientX,
+              y: e.clientY,
+              elapsed: 0,
+              duration: getMineDuration(hit.type),
+              ticked: false,
+              isWorkstation,
+            };
+            showSelectionOutline(hit.key, hit.normal);
+            hud.setMineRing(
+              true,
+              e.clientX,
+              e.clientY,
+              0.04,
+              isWorkstation ? `פירוק ${def.he}` : def.he,
+            );
+          } else {
+            cancelMineHold();
+          }
+        }
       }
     } catch (err) {
       ptrs.clear();
       gesture = null;
+      cancelMineHold();
       reportDiagnosticError(err, 'שגיאת מגע בהתחלת לחיצה');
     }
   };
@@ -834,15 +1079,13 @@ function boot(): void {
     try {
       const p = ptrs.get(e.pointerId);
       if (!p || !gesture) {
-        if (e.pointerType === 'mouse' && !crafting.isOpen() && !furnace.isOpen()) {
+        if (e.pointerType === 'mouse' && !crafting.isOpen() && !furnace.isOpen() && !healthPanel.isOpen()) {
           const hit = pickAt(e.clientX, e.clientY);
           if (hit) {
             hoverKey = hit.key;
             showSelectionOutline(hit.key, hit.normal);
           } else {
             hoverKey = null;
-            highlightKey = null;
-            highlightNormal = null;
             hlWire.visible = false;
             hlFace.visible = false;
           }
@@ -857,6 +1100,7 @@ function boot(): void {
       p.lastSeen = performance.now();
 
       if (gesture.pinch && ptrs.size >= 2) {
+        cancelMineHold();
         const ps = pinchStats();
         if (gesture.d > 1 && ps.d > 1) {
           const nextZoom = (rig.goal.zoom * ps.d) / gesture.d;
@@ -874,8 +1118,9 @@ function boot(): void {
         return;
       }
 
-      if (!gesture.moved && Math.hypot(e.clientX - p.sx, e.clientY - p.sy) > 10) {
+      if (!gesture.moved && Math.hypot(e.clientX - p.sx, e.clientY - p.sy) >= DRAG_THRESHOLD_PX) {
         gesture.moved = true;
+        cancelMineHold();
       }
       if (gesture.moved) {
         if (p.btn === 2 || e.shiftKey) {
@@ -884,10 +1129,14 @@ function boot(): void {
           rig.goal.theta -= dx * 0.008;
           rig.goal.phi = Math.max(MIN_POLAR, Math.min(MAX_POLAR, rig.goal.phi - dy * 0.006));
         }
+      } else if (mineHold && mineHold.pointerId === e.pointerId) {
+        mineHold.x = e.clientX;
+        mineHold.y = e.clientY;
       }
     } catch (err) {
       ptrs.clear();
       gesture = null;
+      cancelMineHold();
       reportDiagnosticError(err, 'שגיאת מגע בזמן גרירה');
     }
   };
@@ -903,13 +1152,17 @@ function boot(): void {
         gesture !== null &&
         !gesture.pinch &&
         !gesture.moved &&
-        e.type === 'pointerup' &&
-        performance.now() - p.t < 650;
+        !gesture.actionDone &&
+        e.type === 'pointerup';
+
+      if (mineHold && mineHold.pointerId === e.pointerId) {
+        cancelMineHold();
+      }
 
       if (ptrs.size === 0) {
         gesture = null;
       } else if (gesture?.pinch) {
-        gesture = { pinch: false, moved: true, d: 0, mx: 0, my: 0 };
+        gesture = { pinch: false, moved: true, actionDone: false, d: 0, mx: 0, my: 0 };
       }
 
       if (wasCleanTap) {
@@ -920,6 +1173,7 @@ function boot(): void {
     } catch (err) {
       ptrs.clear();
       gesture = null;
+      cancelMineHold();
       reportDiagnosticError(err, 'שגיאת מגע בסיום לחיצה');
     }
   };
@@ -927,6 +1181,7 @@ function boot(): void {
   const resetAllPointers = () => {
     ptrs.clear();
     gesture = null;
+    cancelMineHold();
   };
 
   const clearLingeringTouchPointers = (e: TouchEvent) => {
@@ -935,7 +1190,10 @@ function boot(): void {
         for (const [id, st] of ptrs) {
           if (st.pointerType === 'touch') ptrs.delete(id);
         }
-        if (ptrs.size === 0) gesture = null;
+        if (ptrs.size === 0) {
+          gesture = null;
+          cancelMineHold();
+        }
       }, 0);
     }
   };
@@ -952,69 +1210,34 @@ function boot(): void {
   const onWebGLContextLost = (e: Event) => {
     e.preventDefault();
     contextLost = true;
-    if (contextLossFallbackTimer !== null) window.clearTimeout(contextLossFallbackTimer);
-    contextLossFallbackTimer = window.setTimeout(() => {
-      contextLossFallbackTimer = null;
-      if (!contextLost || rig.backend !== 'webgl') return;
-      const oldCanvas = canvas;
-      const nextCanvas = rig.switchToCanvas2D();
-      if (nextCanvas) {
-        unbindCanvasListeners(oldCanvas);
-        canvas = nextCanvas;
-        bindCanvasListeners(canvas);
-        resetAllPointers();
-        contextLost = false;
-        fallbackEl.hidden = true;
-        worldDirty = true;
-        syncResize(true);
-      }
-    }, 1200);
+    cancelMineHold();
+    rig.setContextLostFlag(true);
+    diagnostics.add('error', 'ההקשר הגרפי אבד — ממתין לשחזור תלת-ממד');
   };
 
   const onWebGLContextRestored = () => {
-    if (contextLossFallbackTimer !== null) {
-      window.clearTimeout(contextLossFallbackTimer);
-      contextLossFallbackTimer = null;
-    }
     contextLost = false;
+    rig.setContextLostFlag(false);
     fallbackEl.hidden = true;
     assets.markNeedsUpdate();
     rig.markTexturesNeedsUpdate();
     worldDirty = true;
     syncResize(true);
+    diagnostics.add('info', 'ההקשר הגרפי שוחזר — תלת-ממד חי פעיל');
   };
 
-  const bindCanvasListeners = (target: HTMLCanvasElement) => {
-    target.addEventListener('pointerdown', onPointerDown);
-    target.addEventListener('pointermove', onPointerMove);
-    target.addEventListener('pointerup', endPointer);
-    target.addEventListener('pointercancel', endPointer);
-    target.addEventListener('contextmenu', onContextMenu);
-    // Prevent touch-orbit drags from scrolling or pulling the outer iPadOS container
-    target.addEventListener('touchmove', onTouchMove, { passive: false });
-    target.addEventListener('wheel', onWheel, { passive: false });
-    // Prevent Safari pinch-page zoom gestures over canvas
-    target.addEventListener('gesturestart', onGesturePrevent);
-    target.addEventListener('gesturechange', onGesturePrevent);
-    target.addEventListener('webglcontextlost', onWebGLContextLost, false);
-    target.addEventListener('webglcontextrestored', onWebGLContextRestored, false);
-  };
+  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+  canvas.addEventListener('contextmenu', onContextMenu);
+  canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+  canvas.addEventListener('wheel', onWheel, { passive: false });
+  canvas.addEventListener('gesturestart', onGesturePrevent);
+  canvas.addEventListener('gesturechange', onGesturePrevent);
+  canvas.addEventListener('webglcontextlost', onWebGLContextLost, false);
+  canvas.addEventListener('webglcontextrestored', onWebGLContextRestored, false);
 
-  const unbindCanvasListeners = (target: HTMLCanvasElement) => {
-    target.removeEventListener('pointerdown', onPointerDown);
-    target.removeEventListener('pointermove', onPointerMove);
-    target.removeEventListener('pointerup', endPointer);
-    target.removeEventListener('pointercancel', endPointer);
-    target.removeEventListener('contextmenu', onContextMenu);
-    target.removeEventListener('touchmove', onTouchMove);
-    target.removeEventListener('wheel', onWheel);
-    target.removeEventListener('gesturestart', onGesturePrevent);
-    target.removeEventListener('gesturechange', onGesturePrevent);
-    target.removeEventListener('webglcontextlost', onWebGLContextLost, false);
-    target.removeEventListener('webglcontextrestored', onWebGLContextRestored, false);
-  };
-
-  bindCanvasListeners(canvas);
   window.addEventListener('pointerup', endPointer);
   window.addEventListener('pointercancel', endPointer);
   window.addEventListener('touchend', clearLingeringTouchPointers, { passive: true });
@@ -1022,10 +1245,7 @@ function boot(): void {
   window.addEventListener('blur', resetAllPointers);
 
   const onPageHide = () => {
-    if (contextLossFallbackTimer !== null) {
-      window.clearTimeout(contextLossFallbackTimer);
-      contextLossFallbackTimer = null;
-    }
+    cancelMineHold();
     rig.releaseContext();
   };
   window.addEventListener('pagehide', onPageHide);
@@ -1039,7 +1259,10 @@ function boot(): void {
     for (const [id, count] of Object.entries(saved.inv)) {
       if (id in ITEMS && (count ?? 0) > 0) inv[id as ItemId] = count;
     }
-    selected = saved.selected && (inv[saved.selected] ?? 0) > 0 ? saved.selected : (Object.keys(inv)[0] as ItemId | undefined) ?? null;
+    selected =
+      saved.selected && (inv[saved.selected] ?? 0) > 0
+        ? saved.selected
+        : ((Object.keys(inv)[0] as ItemId | undefined) ?? null);
     saved.unlocked.forEach((id) => unlocked.add(id));
     craftedFurnace = saved.craftedFurnace;
     audio.setMuted(saved.muted);
@@ -1051,47 +1274,13 @@ function boot(): void {
   }
 
   hud.setMuted(audio.isMuted());
+  hud.setMusicPlaying(audio.isMusicPlaying());
   hud.setMode(mode);
   hud.setPeelLevel(peelLevel);
   hud.setFurnaceActive(furnaceState.active);
   hud.renderHotbar(inv, selected);
+  refreshProgressionUI();
   worldDirty = true;
-
-  const springSnapshots: Array<{ key: string; scale: number }> = [];
-  const chipSnapshots: RenderChipItem[] = [];
-  const buildRenderState = (timeSec: number): CanvasRenderState => {
-    springSnapshots.length = 0;
-    for (let i = 0; i < springs.length; i++) {
-      const s = springs[i];
-      springSnapshots.push({ key: s.key, scale: springScale(s.elapsed / s.duration) });
-    }
-    chipSnapshots.length = 0;
-    for (let i = 0; i < chips.length; i++) {
-      const c = chips[i];
-      chipSnapshots.push({
-        x: c.pos.x,
-        y: c.pos.y,
-        z: c.pos.z,
-        size: 0.16 * Math.min(1, c.life * 2.6),
-        color: c.color,
-      });
-    }
-    return {
-      world,
-      springs: springSnapshots,
-      chips: chipSnapshots,
-      lightPositions,
-      cutoffY: getCutoffY(),
-      peelLevel,
-      furnaceActive: furnaceState.active,
-      dustPositions: rig.getDustPositions(),
-      highlightKey,
-      highlightNormal,
-      highlightOpacity,
-      flashKey,
-      timeSec,
-    };
-  };
 
   // ------- ResizeObserver & Immediate Synchronous Re-Render -------
   let lastSizeKey = '';
@@ -1106,7 +1295,7 @@ function boot(): void {
       const resized = rig.resize(cw, ch, !userAdjustedZoom);
       if (resized && !contextLost && !document.hidden) {
         if (worldDirty) rebuildWorldMeshes();
-        rig.renderFrame(buildRenderState(performance.now() * 0.001));
+        rig.renderScene();
       }
     }
   };
@@ -1145,14 +1334,37 @@ function boot(): void {
       return;
     }
 
-    // Spring block animations
+    // Advance natural hold-to-mine progress ring
+    if (mineHold && gesture && !gesture.moved && !gesture.pinch && !gesture.actionDone) {
+      mineHold.elapsed += dt;
+      const prog = Math.min(1, mineHold.elapsed / mineHold.duration);
+      const def = ITEMS[mineHold.type];
+      hud.setMineRing(
+        true,
+        mineHold.x,
+        mineHold.y,
+        prog,
+        mineHold.isWorkstation ? `פירוק ${def.he}` : def.he,
+      );
+      if (!mineHold.ticked && prog >= 0.45) {
+        mineHold.ticked = true;
+        audio.mineTick(def.snd);
+        flashBlock(mineHold.key, mineHold.normal);
+      }
+      if (prog >= 1) {
+        const done = mineHold;
+        gesture.actionDone = true;
+        cancelMineHold();
+        executeMineBlock(done.key, done.normal);
+      }
+    }
+
     if (springs.length > 0) {
       for (const s of springs) s.elapsed += dt;
       springs = springs.filter((s) => s.elapsed < s.duration);
       worldDirty = true;
     }
 
-    // Background furnace smelting
     const furnaceChanged = furnace.tick(dt);
     if (furnaceChanged) {
       hud.setFurnaceActive(furnaceState.active);
@@ -1166,44 +1378,46 @@ function boot(): void {
     if (worldDirty) rebuildWorldMeshes();
 
     rig.stepCamera(camDt);
+    assets.update(tSec, rig.getLanternBoost());
+    rig.updateAtmosphere(tSec, dt);
     rig.updateDust(tSec);
     rig.updateLights(lightPositions, tSec);
 
     if (flashTimer > 0) {
       flashTimer -= dt;
       flashCube.visible = flashTimer > 0;
-      if (flashTimer <= 0) {
-        flashKey = null;
-        if (!hoverKey) {
-          highlightKey = null;
-          highlightNormal = null;
-          hlWire.visible = false;
-          hlFace.visible = false;
-        }
+      if (flashTimer <= 0 && !hoverKey && !mineHold) {
+        hlWire.visible = false;
+        hlFace.visible = false;
       }
     } else if (hlFace.visible) {
       highlightOpacity = 0.16 + Math.sin(tSec * 5.2) * 0.08;
-      const mat = hlFace.material as THREE.MeshBasicMaterial;
-      mat.opacity = highlightOpacity;
+      (hlFace.material as THREE.MeshBasicMaterial).opacity = highlightOpacity;
     }
 
     if (chips.length > 0 || chipMesh.count > 0) {
       updateChips(dt);
     }
 
-    rig.renderFrame(buildRenderState(tSec));
+    rig.renderScene();
     requestAnimationFrame(loop);
   };
 
   requestAnimationFrame(loop);
   fallbackEl.hidden = true;
 
-  // Clean diagnostic hook for deterministic Playwright QA
+  // Diagnostic hook for automated Playwright WebGL2 QA
   (window as unknown as Record<string, unknown>).__game = {
     inv,
     world,
     get backend() {
-      return rig.backend;
+      return 'webgl';
+    },
+    get theme() {
+      return rig.getTheme();
+    },
+    get mineHoldActive() {
+      return mineHold !== null;
     },
     get grid() {
       return crafting.grid;
@@ -1235,6 +1449,9 @@ function boot(): void {
     get frames() {
       return frames;
     },
+    get hasPlacedTable() {
+      return hasPlacedTable();
+    },
     get view() {
       return {
         theta: rig.goal.theta,
@@ -1255,24 +1472,8 @@ function boot(): void {
       return rig.getGpuConfig();
     },
     sampleColors() {
-      if (!contextLost && sceneWrap.clientWidth >= 8 && sceneWrap.clientHeight >= 8) {
-        if (worldDirty) rebuildWorldMeshes();
-        rig.renderFrame(buildRenderState(performance.now() * 0.001));
-      }
-      const c = rig.canvas;
-      if (!c || c.width === 0 || c.height === 0) return { colors: 0, w: c?.width || 0, h: c?.height || 0 };
-      const t = document.createElement('canvas');
-      t.width = 96;
-      t.height = 96;
-      const g = t.getContext('2d');
-      if (!g) return { colors: 0, w: c.width, h: c.height };
-      g.drawImage(c, 0, 0, 96, 96);
-      const data = g.getImageData(0, 0, 96, 96).data;
-      const buckets = new Set<string>();
-      for (let i = 0; i < data.length; i += 4) {
-        buckets.add(`${data[i] >> 3},${data[i + 1] >> 3},${data[i + 2] >> 3}`);
-      }
-      return { colors: buckets.size, w: c.width, h: c.height };
+      if (!contextLost && worldDirty) rebuildWorldMeshes();
+      return rig.sampleColors();
     },
     screenOf(gx: number, gy: number, gz: number, n?: [number, number, number]) {
       const [wx, wy, wz] = toWorldPos(gx, gy, gz);
@@ -1292,11 +1493,18 @@ function boot(): void {
       };
     },
     dispose() {
-      if (contextLossFallbackTimer !== null) {
-        window.clearTimeout(contextLossFallbackTimer);
-        contextLossFallbackTimer = null;
-      }
-      unbindCanvasListeners(canvas);
+      cancelMineHold();
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', endPointer);
+      canvas.removeEventListener('pointercancel', endPointer);
+      canvas.removeEventListener('contextmenu', onContextMenu);
+      canvas.removeEventListener('touchmove', onTouchMove);
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('gesturestart', onGesturePrevent);
+      canvas.removeEventListener('gesturechange', onGesturePrevent);
+      canvas.removeEventListener('webglcontextlost', onWebGLContextLost, false);
+      canvas.removeEventListener('webglcontextrestored', onWebGLContextRestored, false);
       resizeObserver?.disconnect();
       window.removeEventListener('resize', onViewportResize);
       window.visualViewport?.removeEventListener('resize', onViewportResize);
@@ -1306,6 +1514,12 @@ function boot(): void {
       window.removeEventListener('touchcancel', clearLingeringTouchPointers);
       window.removeEventListener('blur', resetAllPointers);
       window.removeEventListener('pagehide', onPageHide);
+      healthPanel.dispose();
+      audio.dispose();
+      stemMat.dispose();
+      stemGeo.dispose();
+      headGeo.dispose();
+      waterGeo.dispose();
       assets.dispose();
       rig.dispose();
     },

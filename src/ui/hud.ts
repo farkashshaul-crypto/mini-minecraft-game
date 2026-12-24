@@ -12,11 +12,15 @@ export const SVG_ICONS = {
   reset: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
   soundOn: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4V9z" fill="currentColor"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
   soundOff: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4V9z" fill="currentColor"/><path d="M16.5 9l5 6M21.5 9l-5 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>`,
+  music: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17.5V6.5l10-2v11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="17.5" r="2.5" fill="currentColor"/><circle cx="16.5" cy="15.5" r="2.5" fill="currentColor"/></svg>`,
   newWorld: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 10-2.3 5.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M20 6v6h-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   expand: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   collapse: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   flame: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.5 2.5C14 6 18 8.5 18 14a6 6 0 11-12 0c0-2.9 1.6-5.2 3.3-6.8-.1 1.6.6 2.7 1.7 3-.3-2.5.4-5.4 1.5-7.7z" fill="#ff7b1c"/><path d="M12 11.2c1.1 1.4 2.5 2.8 2.5 4.9a2.5 2.5 0 01-5 0c0-1.9 1.2-3.4 2.5-4.9z" fill="#ffe478"/></svg>`,
 } as const;
+
+const RING_CIRCUMFERENCE = 2 * Math.PI * 30;
+const HOTBAR_MIN_SLOTS = 6;
 
 export interface HudCallbacks {
   onMode: (mode: GameMode) => void;
@@ -28,16 +32,20 @@ export interface HudCallbacks {
   onResetView: () => void;
   onSelectItem: (id: ItemId) => void;
   onToggleMute: () => void;
+  onToggleMusic: () => void;
   onConfirmNewWorld: () => void;
 }
 
 export interface HudController {
   setMode: (mode: GameMode) => void;
   setMuted: (muted: boolean) => void;
+  setMusicPlaying: (playing: boolean) => void;
+  setCraftLabel: (hasPlacedTable: boolean) => void;
   setCraftOpen: (open: boolean) => void;
   setFurnaceOpen: (open: boolean) => void;
   setFurnaceActive: (active: boolean) => void;
   setPeelLevel: (level: number) => void;
+  setMineRing: (visible: boolean, x?: number, y?: number, progress?: number, label?: string) => void;
   renderHotbar: (inv: Partial<Record<ItemId, number>>, selected: ItemId | null) => void;
   showToast: (msg: string, tone?: 'info' | 'unlock' | 'warn') => void;
   spawnPickup: (x: number, y: number, item: ItemId, amount: number) => void;
@@ -50,6 +58,7 @@ export function createHud(
 ): HudController {
   const uiRoot = document.getElementById('ui')!;
   const btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
+  const btnMusic = document.getElementById('btn-music') as HTMLButtonElement | null;
   const btnNewWorld = document.getElementById('btn-new-world') as HTMLButtonElement;
   const btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement | null;
   const appEl = document.getElementById('app') as HTMLElement;
@@ -57,9 +66,14 @@ export function createHud(
   const toastEl = document.getElementById('toast') as HTMLDivElement;
   const floatLayer = document.getElementById('float-layer') as HTMLDivElement;
 
+  const mineRing = document.getElementById('mine-ring') as HTMLDivElement;
+  const mineRingArc = document.getElementById('mine-ring-arc') as unknown as SVGCircleElement;
+  const mineRingLabel = document.getElementById('mine-ring-label') as HTMLSpanElement;
+
   const btnMine = document.getElementById('btn-mine') as HTMLButtonElement;
   const btnPlace = document.getElementById('btn-place') as HTMLButtonElement;
   const btnCraft = document.getElementById('btn-craft') as HTMLButtonElement;
+  const btnCraftTx = btnCraft.querySelector('.tx') as HTMLSpanElement;
   const btnFurnace = document.getElementById('btn-furnace') as HTMLButtonElement;
   const btnPeel = document.getElementById('btn-peel') as HTMLButtonElement;
   const btnRotL = document.getElementById('btn-rotl') as HTMLButtonElement;
@@ -83,6 +97,7 @@ export function createHud(
   btnRotR.querySelector('.ic')!.innerHTML = SVG_ICONS.rotR;
   btnReset.querySelector('.ic')!.innerHTML = SVG_ICONS.reset;
   btnMute.innerHTML = SVG_ICONS.soundOn;
+  if (btnMusic) btnMusic.innerHTML = SVG_ICONS.music;
   btnNewWorld.innerHTML = SVG_ICONS.newWorld;
   if (btnFullscreen) btnFullscreen.innerHTML = SVG_ICONS.expand;
 
@@ -95,7 +110,7 @@ export function createHud(
     if (toastTimer !== null) window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => {
       toastEl.classList.remove('show');
-    }, 2400);
+    }, 2600);
   };
 
   const spawnPickup = (x: number, y: number, item: ItemId, amount: number) => {
@@ -103,7 +118,7 @@ export function createHud(
     el.className = 'pickup-float';
     el.innerHTML = `<img alt="" src="${iconURL[item]}"><span>+${amount} ${ITEMS[item].he}</span>`;
     el.style.left = `${Math.max(56, Math.min(window.innerWidth - 56, x))}px`;
-    el.style.top = `${Math.max(58, Math.min(window.innerHeight - 135, y))}px`;
+    el.style.top = `${Math.max(76, Math.min(window.innerHeight - 175, y))}px`;
     floatLayer.appendChild(el);
     window.setTimeout(() => el.remove(), 950);
   };
@@ -119,6 +134,17 @@ export function createHud(
     btnMute.innerHTML = muted ? SVG_ICONS.soundOff : SVG_ICONS.soundOn;
     btnMute.setAttribute('aria-label', muted ? 'הפעלת שמע' : 'השתקת שמע');
     btnMute.classList.toggle('muted', muted);
+  };
+
+  const setMusicPlaying = (playing: boolean) => {
+    if (!btnMusic) return;
+    btnMusic.classList.toggle('music-on', playing);
+    btnMusic.setAttribute('aria-pressed', String(playing));
+    btnMusic.setAttribute('aria-label', playing ? 'כיבוי מוזיקת רקע' : 'הפעלת מוזיקת רקע');
+  };
+
+  const setCraftLabel = (hasPlacedTable: boolean) => {
+    btnCraftTx.textContent = hasPlacedTable ? 'שולחן יצירה' : 'יצירה 2×2';
   };
 
   const setCraftOpen = (open: boolean) => {
@@ -139,23 +165,29 @@ export function createHud(
     btnPeel.classList.toggle('on-peel', level > 0);
     if (level > 0) {
       peelBadge.hidden = false;
-      peelBadge.textContent = `שכבה -${level} · הצג הכל`;
+      peelBadge.textContent = `שכבה −${level} · הצג הכל`;
     } else {
       peelBadge.hidden = true;
     }
   };
 
+  const setMineRing = (visible: boolean, x = 0, y = 0, progress = 0, label = '') => {
+    if (!visible) {
+      mineRing.hidden = true;
+      return;
+    }
+    const clamped = Math.max(0, Math.min(1, progress));
+    mineRing.hidden = false;
+    mineRing.style.left = `${x}px`;
+    mineRing.style.top = `${y}px`;
+    mineRingArc.style.strokeDasharray = String(RING_CIRCUMFERENCE);
+    mineRingArc.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - clamped));
+    mineRingLabel.textContent = label;
+  };
+
   const renderHotbar = (inv: Partial<Record<ItemId, number>>, selected: ItemId | null) => {
     hotbar.innerHTML = '';
     const keys = (Object.keys(inv) as ItemId[]).filter((k) => (inv[k] ?? 0) > 0);
-    if (!keys.length) {
-      const empty = document.createElement('div');
-      empty.className = 'hb-empty';
-      empty.textContent = 'התרמיל ריק — חצבו עץ 🌳';
-      hotbar.appendChild(empty);
-      selLabel.textContent = '';
-      return;
-    }
     for (const id of keys) {
       const count = inv[id] ?? 0;
       const btn = document.createElement('button');
@@ -166,6 +198,13 @@ export function createHud(
       btn.title = ITEMS[id].he;
       btn.innerHTML = `<img alt="" src="${iconURL[id]}"><span class="cnt">${count}</span>`;
       hotbar.appendChild(btn);
+    }
+    // Render crisp Minecraft-style empty hotbar frames up to 6 slots
+    for (let i = keys.length; i < HOTBAR_MIN_SLOTS; i++) {
+      const frame = document.createElement('div');
+      frame.className = 'slot empty-slot';
+      frame.setAttribute('aria-hidden', 'true');
+      hotbar.appendChild(frame);
     }
     selLabel.textContent = selected && (inv[selected] ?? 0) > 0 ? ITEMS[selected].he : '';
   };
@@ -220,6 +259,7 @@ export function createHud(
   btnRotR.addEventListener('click', () => callbacks.onRotate(1));
   btnReset.addEventListener('click', () => callbacks.onResetView());
   btnMute.addEventListener('click', () => callbacks.onToggleMute());
+  btnMusic?.addEventListener('click', () => callbacks.onToggleMusic());
 
   btnNewWorld.addEventListener('click', () => {
     resetModal.hidden = false;
@@ -233,21 +273,23 @@ export function createHud(
   });
 
   hotbar.addEventListener('click', (e) => {
-    const target = (e.target as HTMLElement).closest<HTMLButtonElement>('.slot');
+    const target = (e.target as HTMLElement).closest<HTMLButtonElement>('.slot[data-item]');
     if (!target || !target.dataset.item) return;
     callbacks.onSelectItem(target.dataset.item as ItemId);
   });
 
-  // Prevent accidental click-through propagation from UI shell
   uiRoot.addEventListener('contextmenu', (e) => e.preventDefault());
 
   return {
     setMode,
     setMuted,
+    setMusicPlaying,
+    setCraftLabel,
     setCraftOpen,
     setFurnaceOpen,
     setFurnaceActive,
     setPeelLevel,
+    setMineRing,
     renderHotbar,
     showToast,
     spawnPickup,

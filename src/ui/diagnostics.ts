@@ -1,3 +1,5 @@
+import { diagnostics } from '../state/diagnostics.ts';
+
 let installed = false;
 
 function extractReason(err: unknown): string {
@@ -25,6 +27,7 @@ function extractReason(err: unknown): string {
 export function reportDiagnosticError(err: unknown, contextHe?: string): void {
   const rawReason = extractReason(err);
   const fullReason = contextHe ? `${contextHe} (${rawReason})` : rawReason;
+  diagnostics.add('error', fullReason);
 
   let banner = document.getElementById('diag-banner') as HTMLDivElement | null;
   let reasonEl = document.getElementById('diag-reason') as HTMLSpanElement | null;

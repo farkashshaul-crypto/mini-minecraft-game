@@ -224,3 +224,28 @@ export function generateUndersideClusters(): UnderCluster[] {
   clusters.push({ x: 0.35, y: -4.75, z: -0.25, sx: 0.85, sy: 0.55, sz: 0.85, kind: 'stone' });
   return clusters;
 }
+
+export interface DecorBox {
+  x: number;
+  y: number;
+  z: number;
+  sx: number;
+  sy: number;
+  sz: number;
+}
+
+/** Decorative animated spring pool + waterfall streaming down the sandy cliff edge (+X side) */
+export const WATER_CASCADE_SEGMENTS: readonly DecorBox[] = [
+  { x: 4.5, y: 1.05, z: -3.0, sx: 1.85, sy: 0.14, sz: 1.02 },
+  { x: 5.56, y: 0.05, z: -3.0, sx: 0.24, sy: 2.1, sz: 0.84 },
+  { x: 5.62, y: -1.65, z: -3.0, sx: 0.2, sy: 1.6, sz: 0.66 },
+  { x: 5.66, y: -2.95, z: -3.0, sx: 0.16, sy: 1.25, sz: 0.48 },
+];
+
+/** Golden meadow wildflowers resting on gy=3 grass tiles (auto-hidden if tile is mined or covered) */
+export const FLOWER_SPOTS: ReadonlyArray<[number, number, number]> = [
+  [-2, 3, 1],
+  [-1, 3, 0],
+  [2, 3, 3],
+];
+

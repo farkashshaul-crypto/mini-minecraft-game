@@ -38,6 +38,8 @@ export type SoundKind =
   | 'click'
   | 'deny';
 
+export type AtmosphereTheme = 'morning' | 'workshop' | 'obsidian';
+
 export type GameMode = 'mine' | 'place';
 
 export interface ItemDef {
@@ -57,6 +59,7 @@ export interface RecipeDef {
   id: string;
   out: ItemId;
   n: number;
+  tier: 2 | 3;
   pat: string[];
   key: Record<string, ItemId>;
   cost: Partial<Record<ItemId, number>>;

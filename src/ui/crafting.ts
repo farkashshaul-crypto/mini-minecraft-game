@@ -2,6 +2,9 @@ import type { ItemId, RecipeDef } from '../types.ts';
 import { ITEMS } from '../data/items.ts';
 import { RECIPES, matchCraftingGrid } from '../data/recipes.ts';
 
+const CELLS_2X2 = [0, 1, 3, 4] as const;
+const CELLS_3X3 = [0, 1, 2, 3, 4, 5, 6, 7, 8] as const;
+
 export interface CraftingCallbacks {
   getInv: () => Partial<Record<ItemId, number>>;
   setInvDelta: (id: ItemId, delta: number) => void;
@@ -29,6 +32,8 @@ export function createCraftingUI(
   cb: CraftingCallbacks,
 ): CraftingController {
   const wrap = document.getElementById('craft-modal') as HTMLDivElement;
+  const titleEl = document.getElementById('craft-title') as HTMLHeadingElement;
+  const bannerEl = document.getElementById('craft-tier-banner') as HTMLDivElement;
   const gridEl = document.getElementById('grid') as HTMLDivElement;
   const outBtn = document.getElementById('out') as HTMLButtonElement;
   const outName = document.getElementById('out-name') as HTMLDivElement;
@@ -57,6 +62,18 @@ export function createCraftingUI(
     return true;
   };
 
+  const returnDisallowedCells = (isTableMode: boolean) => {
+    if (isTableMode) return;
+    for (let i = 0; i < 9; i++) {
+      if (CELLS_2X2.includes(i as (typeof CELLS_2X2)[number])) continue;
+      if (grid[i]) {
+        const g = grid[i]!;
+        grid[i] = null;
+        cb.setInvDelta(g, 1);
+      }
+    }
+  };
+
   const clearGridToInv = () => {
     let returned = false;
     for (let i = 0; i < 9; i++) {
@@ -71,11 +88,17 @@ export function createCraftingUI(
   };
 
   const fillRecipe = (r: RecipeDef) => {
+    const isTableMode = cb.hasPlacedTable();
+    if (r.tier === 3 && !isTableMode) {
+      cb.onSound('deny');
+      cb.onToast(`כדי להכין ${ITEMS[r.out].he} — צרו שולחן יצירה והניחו אותו באי`, 'warn');
+      return;
+    }
     clearGridToInv();
     const h = r.pat.length;
     const w = r.pat[0].length;
-    const ro = h === 3 ? 0 : h === 1 ? 1 : 0;
-    const co = w === 3 ? 0 : w === 1 ? 1 : 0;
+    const ro = isTableMode ? (h === 3 ? 0 : h === 1 ? 1 : 0) : 0;
+    const co = isTableMode ? (w === 3 ? 0 : w === 1 ? 1 : 0) : 0;
     for (let row = 0; row < h; row++) {
       const line = r.pat[row];
       for (let col = 0; col < line.length; col++) {
@@ -109,14 +132,22 @@ export function createCraftingUI(
 
   const render = () => {
     if (wrap.hidden) return;
+    const isTableMode = cb.hasPlacedTable();
+    returnDisallowedCells(isTableMode);
+
     const inv = cb.getInv();
     if (hand && (inv[hand] ?? 0) <= 0) hand = null;
 
-    btnPickup.hidden = !cb.hasPlacedTable();
+    titleEl.textContent = isTableMode ? 'שולחן יצירה' : 'יצירה אישית (2×2)';
+    bannerEl.hidden = isTableMode;
+    btnPickup.hidden = !isTableMode;
 
-    // 3x3 grid
+    // 2×2 personal crafting grid vs authentic 3×3 placed table
+    gridEl.classList.toggle('grid-2x2', !isTableMode);
     gridEl.innerHTML = '';
-    for (let i = 0; i < 9; i++) {
+    const activeCells = isTableMode ? CELLS_3X3 : CELLS_2X2;
+    for (let pos = 0; pos < activeCells.length; pos++) {
+      const i = activeCells[pos];
       const item = grid[i];
       const cell = document.createElement('button');
       cell.type = 'button';
@@ -134,7 +165,8 @@ export function createCraftingUI(
     }
 
     // Output slot
-    const match = matchCraftingGrid(grid);
+    const rawMatch = matchCraftingGrid(grid);
+    const match = rawMatch && (rawMatch.tier === 2 || isTableMode) ? rawMatch : null;
     if (match) {
       outBtn.classList.add('ready');
       outBtn.innerHTML = `<img alt="" src="${iconURL[match.out]}"><span class="cnt">${match.n}</span>`;
@@ -144,7 +176,7 @@ export function createCraftingUI(
       outBtn.classList.remove('ready');
       outBtn.innerHTML = '';
       outBtn.setAttribute('aria-label', 'אין תוצר');
-      outName.textContent = 'סדרו חומרים ברשת';
+      outName.textContent = isTableMode ? 'סדרו חומרים ברשת 3×3' : 'סדרו חומרים ברשת 2×2';
     }
 
     // Player inventory inside crafting panel
@@ -169,15 +201,18 @@ export function createCraftingUI(
       }
     }
 
-    // Smart Green Recipe Book: craftable first, missing below
+    // Smart Green Recipe Book with authentic 2×2 -> 3×3 table gating
     bookEl.innerHTML = '';
-    const readyList = RECIPES.filter((r) => canCraftRecipe(r, true));
-    const lockedList = RECIPES.filter((r) => !canCraftRecipe(r, true));
+    const readyList = RECIPES.filter((r) => (r.tier === 2 || isTableMode) && canCraftRecipe(r, true));
+    const missingList = RECIPES.filter((r) => (r.tier === 2 || isTableMode) && !canCraftRecipe(r, true));
+    const tierLockedList = !isTableMode ? RECIPES.filter((r) => r.tier === 3) : [];
 
     if (!readyList.length) {
       const hint = document.createElement('div');
       hint.className = 'book-empty';
-      hint.textContent = 'חצבו גזע אלון או אבן כדי לפתוח מתכונים';
+      hint.textContent = isTableMode
+        ? 'חצבו גזע אלון או אבן כדי לפתוח מתכונים'
+        : 'חצבו גזע אלון ליצירת קרשים ושולחן יצירה';
       bookEl.appendChild(hint);
     }
 
@@ -191,13 +226,24 @@ export function createCraftingUI(
       bookEl.appendChild(b);
     }
 
-    for (const r of lockedList) {
+    for (const r of missingList) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'recipe locked';
       b.disabled = true;
       b.dataset.r = r.id;
       b.innerHTML = `<img alt="" src="${iconURL[r.out]}"><span class="r-text"><span class="r-title">${ITEMS[r.out].he}</span><span class="r-miss">${missingText(r)}</span></span>`;
+      bookEl.appendChild(b);
+    }
+
+    for (const r of tierLockedList) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'recipe locked tier-locked';
+      b.dataset.r = r.id;
+      b.dataset.tierLock = '1';
+      b.setAttribute('aria-disabled', 'true');
+      b.innerHTML = `<img alt="" src="${iconURL[r.out]}"><span class="r-text"><span class="r-title">${ITEMS[r.out].he}</span><span class="r-miss">נדרש להניח שולחן יצירה באי 🔒</span></span>`;
       bookEl.appendChild(b);
     }
   };
@@ -221,7 +267,6 @@ export function createCraftingUI(
 
   const toggle = () => (wrap.hidden ? open() : close());
 
-  // Event bindings
   gridEl.addEventListener('click', (e) => {
     const cell = (e.target as HTMLElement).closest<HTMLButtonElement>('.cell');
     if (!cell) return;
@@ -255,6 +300,15 @@ export function createCraftingUI(
   });
 
   bookEl.addEventListener('click', (e) => {
+    const tierBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('.recipe[data-tier-lock]');
+    if (tierBtn && tierBtn.dataset.r) {
+      const recipe = RECIPES.find((r) => r.id === tierBtn.dataset.r);
+      if (recipe) {
+        cb.onSound('deny');
+        cb.onToast(`כדי להכין ${ITEMS[recipe.out].he} — צרו שולחן יצירה מ-4 קרשים והניחו אותו באי`, 'warn');
+      }
+      return;
+    }
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.recipe.ready');
     if (!btn || !btn.dataset.r) return;
     const recipe = RECIPES.find((r) => r.id === btn.dataset.r);
@@ -263,15 +317,18 @@ export function createCraftingUI(
   });
 
   outBtn.addEventListener('click', () => {
+    const isTableMode = cb.hasPlacedTable();
     const match = matchCraftingGrid(grid);
-    if (!match) {
+    if (!match || (match.tier === 3 && !isTableMode)) {
       cb.onSound('deny');
       return;
     }
     grid.fill(null);
     cb.onSound('craft');
     cb.onCrafted(match.out, match.n, match.id);
-    cb.onToast(`✨ נוצר: ${ITEMS[match.out].he} ×${match.n}`, 'info');
+    if (match.id !== 'table' && match.id !== 'furnace') {
+      cb.onToast(`✨ נוצר: ${ITEMS[match.out].he} ×${match.n}`, 'info');
+    }
     render();
   });
 
