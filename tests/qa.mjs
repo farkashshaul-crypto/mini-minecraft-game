@@ -153,19 +153,10 @@ async function mineBlockType(page, type) {
 
 async function checkCanvasPixels(page) {
   return page.evaluate(() => {
-    const c = document.querySelector('#scene canvas');
-    if (!c) return 0;
-    const t = document.createElement('canvas');
-    t.width = 96;
-    t.height = 96;
-    const ctx = t.getContext('2d');
-    ctx.drawImage(c, 0, 0, 96, 96);
-    const data = ctx.getImageData(0, 0, 96, 96).data;
-    const buckets = new Set();
-    for (let i = 0; i < data.length; i += 4) {
-      buckets.add(`${data[i] >> 3},${data[i + 1] >> 3},${data[i + 2] >> 3}`);
+    if (window.__game && typeof window.__game.sampleColors === 'function') {
+      return window.__game.sampleColors().colors;
     }
-    return buckets.size;
+    return 0;
   });
 }
 

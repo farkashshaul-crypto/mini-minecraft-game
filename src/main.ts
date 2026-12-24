@@ -1,3 +1,6 @@
+import { installGlobalDiagnostics, reportDiagnosticError } from './ui/diagnostics.ts';
+installGlobalDiagnostics();
+
 import './style.css';
 import * as THREE from 'three';
 import type { BlockId, FurnaceState, GameMode, ItemId, WorldCell } from './types.ts';
@@ -65,10 +68,17 @@ function springScale(t: number): number {
 }
 
 function boot(): void {
-  const fallbackEl = document.getElementById('fallback') as HTMLDivElement;
-  const sceneWrap = document.getElementById('scene') as HTMLDivElement;
+  const fallbackEl = document.getElementById('fallback') as HTMLDivElement | null;
+  const sceneWrap = document.getElementById('scene') as HTMLDivElement | null;
+  const uiEl = document.getElementById('ui');
+  const barEl = document.getElementById('bar');
 
-  const showWebGLFallback = (message: string) => {
+  if (!fallbackEl || !sceneWrap || !uiEl || !barEl) {
+    reportDiagnosticError('רכיבי המסך טרם נטענו במלואם — נסו ללחוץ על רענון', 'שגיאת טעינת דף');
+    return;
+  }
+
+  const showWebGLFallback = (message: string, err?: unknown) => {
     fallbackEl.innerHTML = '';
     const msg = document.createElement('div');
     msg.textContent = message;
@@ -79,17 +89,20 @@ function boot(): void {
     fallbackEl.appendChild(msg);
     fallbackEl.appendChild(retryBtn);
     fallbackEl.hidden = false;
+    if (err !== undefined) {
+      reportDiagnosticError(err, 'שגיאת מנוע תלת-ממד');
+    }
   };
 
   let rig: ReturnType<typeof createSceneRig>;
   try {
     rig = createSceneRig(sceneWrap);
     if (!rig.renderer.getContext()) {
-      showWebGLFallback('הדפדפן לא הצליח להפעיל תצוגה תלת-ממדית. נסו לרענן את התצוגה.');
+      showWebGLFallback('הדפדפן לא הצליח להפעיל תצוגה תלת-ממדית. נסו לרענן את התצוגה.', 'הקשר גרפי לא זמין');
       return;
     }
-  } catch {
-    showWebGLFallback('הדפדפן לא תומך בתלת-ממד. נסו לפתוח בדפדפן כרום או ספארי מעודכנים.');
+  } catch (err) {
+    showWebGLFallback('הדפדפן לא תומך בתלת-ממד. נסו לפתוח בדפדפן כרום או ספארי מעודכנים.', err);
     return;
   }
 
@@ -713,7 +726,7 @@ function boot(): void {
     changeInv(placeType, -1);
   };
 
-  // ------- Touch & Mouse Camera Controls -------
+  // ------- Touch & Mouse Camera Controls (Bulletproof iPad mini Safari / Chrome) -------
   const canvas = rig.renderer.domElement;
   interface PtrState {
     x: number;
@@ -721,20 +734,55 @@ function boot(): void {
     sx: number;
     sy: number;
     t: number;
+    lastSeen: number;
     btn: number;
+    pointerType: string;
   }
   const ptrs = new Map<number, PtrState>();
   let gesture: { pinch: boolean; moved: boolean; d: number; mx: number; my: number } | null = null;
 
+  const safeSetPointerCapture = (pointerId: number) => {
+    try {
+      canvas.setPointerCapture?.(pointerId);
+    } catch {
+      // Safari / Chrome on iPadOS may throw NotFoundError or InvalidStateError on multi-touch pointer capture
+    }
+  };
+
+  const safeReleasePointerCapture = (pointerId: number) => {
+    try {
+      if (canvas.hasPointerCapture?.(pointerId)) {
+        canvas.releasePointerCapture?.(pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors on iPadOS WebKit
+    }
+  };
+
+  const pruneStaleTouchPointers = (now: number) => {
+    for (const [id, st] of ptrs) {
+      if (st.pointerType === 'touch' && now - st.lastSeen > 3000) {
+        ptrs.delete(id);
+      }
+    }
+  };
+
   const pinchStats = () => {
     const arr = Array.from(ptrs.values());
+    if (arr.length < 2) return { d: 0, mx: 0, my: 0 };
     const d = Math.hypot(arr[0].x - arr[1].x, arr[0].y - arr[1].y);
     const mx = (arr[0].x + arr[1].x) / 2;
     const my = (arr[0].y + arr[1].y) / 2;
-    return { d, mx, my };
+    return {
+      d: Number.isFinite(d) ? d : 0,
+      mx: Number.isFinite(mx) ? mx : 0,
+      my: Number.isFinite(my) ? my : 0,
+    };
   };
 
   const panByPixels = (dx: number, dy: number) => {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (!Number.isFinite(rig.view.zoom) || rig.view.zoom <= 0) return;
     const right = new THREE.Vector3(Math.cos(rig.view.theta), 0, -Math.sin(rig.view.theta));
     const fwd = new THREE.Vector3(Math.sin(rig.view.theta), 0, Math.cos(rig.view.theta));
     rig.goal.target.addScaledVector(right, -dx / rig.view.zoom);
@@ -744,96 +792,154 @@ function boot(): void {
   };
 
   canvas.addEventListener('pointerdown', (e) => {
-    audio.unlock();
-    canvas.setPointerCapture?.(e.pointerId);
-    ptrs.set(e.pointerId, {
-      x: e.clientX,
-      y: e.clientY,
-      sx: e.clientX,
-      sy: e.clientY,
-      t: performance.now(),
-      btn: e.button,
-    });
-    if (ptrs.size >= 2) {
-      const ps = pinchStats();
-      gesture = { pinch: true, moved: true, d: ps.d, mx: ps.mx, my: ps.my };
-    } else {
-      gesture = { pinch: false, moved: false, d: 0, mx: 0, my: 0 };
+    try {
+      audio.unlock();
+      const now = performance.now();
+      pruneStaleTouchPointers(now);
+
+      ptrs.set(e.pointerId, {
+        x: e.clientX,
+        y: e.clientY,
+        sx: e.clientX,
+        sy: e.clientY,
+        t: now,
+        lastSeen: now,
+        btn: e.button,
+        pointerType: e.pointerType || 'touch',
+      });
+
+      safeSetPointerCapture(e.pointerId);
+
+      if (ptrs.size >= 2) {
+        const ps = pinchStats();
+        gesture = { pinch: true, moved: true, d: ps.d, mx: ps.mx, my: ps.my };
+      } else {
+        gesture = { pinch: false, moved: false, d: 0, mx: 0, my: 0 };
+      }
+    } catch (err) {
+      ptrs.clear();
+      gesture = null;
+      reportDiagnosticError(err, 'שגיאת מגע בהתחלת לחיצה');
     }
   });
 
   canvas.addEventListener('pointermove', (e) => {
-    const p = ptrs.get(e.pointerId);
-    if (!p || !gesture) {
-      if (e.pointerType === 'mouse' && !crafting.isOpen() && !furnace.isOpen()) {
-        const hit = pickAt(e.clientX, e.clientY);
-        if (hit) {
-          hoverKey = hit.key;
-          showSelectionOutline(hit.key, hit.normal);
-        } else {
-          hoverKey = null;
-          hlWire.visible = false;
-          hlFace.visible = false;
+    try {
+      const p = ptrs.get(e.pointerId);
+      if (!p || !gesture) {
+        if (e.pointerType === 'mouse' && !crafting.isOpen() && !furnace.isOpen()) {
+          const hit = pickAt(e.clientX, e.clientY);
+          if (hit) {
+            hoverKey = hit.key;
+            showSelectionOutline(hit.key, hit.normal);
+          } else {
+            hoverKey = null;
+            hlWire.visible = false;
+            hlFace.visible = false;
+          }
+        }
+        return;
+      }
+
+      const dx = e.clientX - p.x;
+      const dy = e.clientY - p.y;
+      p.x = e.clientX;
+      p.y = e.clientY;
+      p.lastSeen = performance.now();
+
+      if (gesture.pinch && ptrs.size >= 2) {
+        const ps = pinchStats();
+        if (gesture.d > 1 && ps.d > 1) {
+          const nextZoom = (rig.goal.zoom * ps.d) / gesture.d;
+          if (Number.isFinite(nextZoom)) {
+            userAdjustedZoom = true;
+            rig.goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoom));
+          }
+        }
+        if (gesture.d > 0) {
+          panByPixels(ps.mx - gesture.mx, ps.my - gesture.my);
+        }
+        gesture.d = ps.d;
+        gesture.mx = ps.mx;
+        gesture.my = ps.my;
+        return;
+      }
+
+      if (!gesture.moved && Math.hypot(e.clientX - p.sx, e.clientY - p.sy) > 10) {
+        gesture.moved = true;
+      }
+      if (gesture.moved) {
+        if (p.btn === 2 || e.shiftKey) {
+          panByPixels(dx, dy);
+        } else if (Number.isFinite(dx) && Number.isFinite(dy)) {
+          rig.goal.theta -= dx * 0.008;
+          rig.goal.phi = Math.max(MIN_POLAR, Math.min(MAX_POLAR, rig.goal.phi - dy * 0.006));
         }
       }
-      return;
-    }
-
-    const dx = e.clientX - p.x;
-    const dy = e.clientY - p.y;
-    p.x = e.clientX;
-    p.y = e.clientY;
-
-    if (gesture.pinch && ptrs.size >= 2) {
-      const ps = pinchStats();
-      if (gesture.d > 0) {
-        userAdjustedZoom = true;
-        rig.goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, (rig.goal.zoom * ps.d) / gesture.d));
-      }
-      panByPixels(ps.mx - gesture.mx, ps.my - gesture.my);
-      gesture.d = ps.d;
-      gesture.mx = ps.mx;
-      gesture.my = ps.my;
-      return;
-    }
-
-    if (!gesture.moved && Math.hypot(e.clientX - p.sx, e.clientY - p.sy) > 9) {
-      gesture.moved = true;
-    }
-    if (gesture.moved) {
-      if (p.btn === 2 || e.shiftKey) {
-        panByPixels(dx, dy);
-      } else {
-        rig.goal.theta -= dx * 0.008;
-        rig.goal.phi = Math.max(MIN_POLAR, Math.min(MAX_POLAR, rig.goal.phi - dy * 0.006));
-      }
+    } catch (err) {
+      ptrs.clear();
+      gesture = null;
+      reportDiagnosticError(err, 'שגיאת מגע בזמן גרירה');
     }
   });
 
   const endPointer = (e: PointerEvent) => {
-    const p = ptrs.get(e.pointerId);
-    if (!p) return;
-    ptrs.delete(e.pointerId);
-    if (
-      gesture &&
-      !gesture.pinch &&
-      !gesture.moved &&
-      e.type === 'pointerup' &&
-      performance.now() - p.t < 550
-    ) {
-      handleTapOnCanvas(e.clientX, e.clientY);
-    }
-    if (ptrs.size === 0) {
+    try {
+      const p = ptrs.get(e.pointerId);
+      if (!p) return;
+      ptrs.delete(e.pointerId);
+      safeReleasePointerCapture(e.pointerId);
+
+      const wasCleanTap =
+        gesture !== null &&
+        !gesture.pinch &&
+        !gesture.moved &&
+        e.type === 'pointerup' &&
+        performance.now() - p.t < 650;
+
+      if (ptrs.size === 0) {
+        gesture = null;
+      } else if (gesture?.pinch) {
+        gesture = { pinch: false, moved: true, d: 0, mx: 0, my: 0 };
+      }
+
+      if (wasCleanTap) {
+        const tapX = Number.isFinite(e.clientX) ? e.clientX : p.x;
+        const tapY = Number.isFinite(e.clientY) ? e.clientY : p.y;
+        handleTapOnCanvas(tapX, tapY);
+      }
+    } catch (err) {
+      ptrs.clear();
       gesture = null;
-    } else if (gesture?.pinch) {
-      gesture = { pinch: false, moved: true, d: 0, mx: 0, my: 0 };
+      reportDiagnosticError(err, 'שגיאת מגע בסיום לחיצה');
+    }
+  };
+
+  const resetAllPointers = () => {
+    ptrs.clear();
+    gesture = null;
+  };
+
+  const clearLingeringTouchPointers = (e: TouchEvent) => {
+    if (e.touches.length === 0) {
+      window.setTimeout(() => {
+        for (const [id, st] of ptrs) {
+          if (st.pointerType === 'touch') ptrs.delete(id);
+        }
+        if (ptrs.size === 0) gesture = null;
+      }, 0);
     }
   };
 
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
+  window.addEventListener('pointerup', endPointer);
+  window.addEventListener('pointercancel', endPointer);
+  window.addEventListener('touchend', clearLingeringTouchPointers, { passive: true });
+  window.addEventListener('touchcancel', clearLingeringTouchPointers, { passive: true });
+  window.addEventListener('blur', resetAllPointers);
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  // Prevent touch-orbit drags from scrolling or pulling the outer Antigravity WebView
+  // Prevent touch-orbit drags from scrolling or pulling the outer iPadOS container
   canvas.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
   canvas.addEventListener(
     'wheel',
@@ -930,7 +1036,9 @@ function boot(): void {
   let frames = 0;
 
   const loop = (now: number) => {
-    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    const rawDt = Math.max(0.001, (now - lastTime) / 1000);
+    const dt = Math.min(0.05, rawDt);
+    const camDt = Math.min(0.25, rawDt);
     lastTime = now;
     const tSec = now * 0.001;
     frames++;
@@ -962,7 +1070,7 @@ function boot(): void {
 
     if (worldDirty) rebuildWorldMeshes();
 
-    rig.stepCamera(dt);
+    rig.stepCamera(camDt);
     rig.updateDust(tSec);
     rig.updateLights(lightPositions, tSec);
 
@@ -1031,6 +1139,42 @@ function boot(): void {
         target: rig.goal.target.toArray(),
       };
     },
+    get cameraSettled() {
+      return (
+        Math.abs(rig.view.theta - rig.goal.theta) < 0.005 &&
+        Math.abs(rig.view.phi - rig.goal.phi) < 0.005 &&
+        Math.abs(rig.view.zoom - rig.goal.zoom) < 0.05 &&
+        rig.view.target.distanceTo(rig.goal.target) < 0.01
+      );
+    },
+    get gpuConfig() {
+      const attrs = rig.renderer.getContext()?.getContextAttributes();
+      return {
+        pixelRatio: rig.renderer.getPixelRatio(),
+        preserveDrawingBuffer: Boolean(attrs?.preserveDrawingBuffer),
+        shadowMapSize: [rig.sunLight.shadow.mapSize.x, rig.sunLight.shadow.mapSize.y],
+      };
+    },
+    sampleColors() {
+      if (!contextLost && sceneWrap.clientWidth >= 8 && sceneWrap.clientHeight >= 8) {
+        if (worldDirty) rebuildWorldMeshes();
+        rig.renderer.render(rig.scene, rig.camera);
+      }
+      const c = rig.renderer.domElement;
+      if (!c || c.width === 0 || c.height === 0) return { colors: 0, w: c?.width || 0, h: c?.height || 0 };
+      const t = document.createElement('canvas');
+      t.width = 96;
+      t.height = 96;
+      const g = t.getContext('2d');
+      if (!g) return { colors: 0, w: c.width, h: c.height };
+      g.drawImage(c, 0, 0, 96, 96);
+      const data = g.getImageData(0, 0, 96, 96).data;
+      const buckets = new Set<string>();
+      for (let i = 0; i < data.length; i += 4) {
+        buckets.add(`${data[i] >> 3},${data[i + 1] >> 3},${data[i + 2] >> 3}`);
+      }
+      return { colors: buckets.size, w: c.width, h: c.height };
+    },
     screenOf(gx: number, gy: number, gz: number, n?: [number, number, number]) {
       const [wx, wy, wz] = toWorldPos(gx, gy, gz);
       return projectToScreen(
@@ -1052,10 +1196,31 @@ function boot(): void {
       resizeObserver?.disconnect();
       window.removeEventListener('resize', onViewportResize);
       window.visualViewport?.removeEventListener('resize', onViewportResize);
+      window.removeEventListener('pointerup', endPointer);
+      window.removeEventListener('pointercancel', endPointer);
+      window.removeEventListener('touchend', clearLingeringTouchPointers);
+      window.removeEventListener('touchcancel', clearLingeringTouchPointers);
+      window.removeEventListener('blur', resetAllPointers);
       assets.dispose();
       rig.dispose();
     },
   };
 }
 
-boot();
+function startWhenDomReady(): void {
+  const run = () => {
+    try {
+      boot();
+    } catch (err) {
+      reportDiagnosticError(err, 'שגיאה באתחול המשחק');
+    }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', run, { once: true });
+  } else {
+    run();
+  }
+}
+
+startWhenDomReady();

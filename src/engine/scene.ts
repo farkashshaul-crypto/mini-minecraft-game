@@ -62,14 +62,16 @@ export interface SceneRig {
   dispose: () => void;
 }
 
+export const MAX_PIXEL_RATIO = 1.5;
+
 export function createSceneRig(container: HTMLElement): SceneRig {
   const renderer = new THREE.WebGLRenderer({
     antialias: true,
     alpha: false,
     powerPreference: 'high-performance',
-    preserveDrawingBuffer: true,
+    preserveDrawingBuffer: false,
   });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.08;
@@ -84,11 +86,11 @@ export function createSceneRig(container: HTMLElement): SceneRig {
 
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 400);
 
-  // 3-Point Studio Lighting
+  // 3-Point Studio Lighting (1024x1024 shadow map for smooth iPad mini GPU memory budget)
   const sunLight = new THREE.DirectionalLight(0xfff3d6, 2.35);
   sunLight.position.set(15, 24, 10);
   sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.mapSize.set(1024, 1024);
   sunLight.shadow.bias = -0.0006;
   sunLight.shadow.normalBias = 0.02;
   sunLight.shadow.radius = 3.5;
@@ -162,6 +164,13 @@ export function createSceneRig(container: HTMLElement): SceneRig {
   };
 
   const applyCamera = () => {
+    if (!Number.isFinite(view.theta)) view.theta = START_THETA;
+    if (!Number.isFinite(view.phi)) view.phi = START_PHI;
+    if (!Number.isFinite(view.zoom) || view.zoom < MIN_ZOOM) view.zoom = MIN_ZOOM;
+    if (view.zoom > MAX_ZOOM) view.zoom = MAX_ZOOM;
+    if (!Number.isFinite(view.target.x) || !Number.isFinite(view.target.y) || !Number.isFinite(view.target.z)) {
+      view.target.copy(START_TARGET);
+    }
     camera.position.set(
       view.target.x + CAMERA_RADIUS * Math.sin(view.phi) * Math.sin(view.theta),
       view.target.y + CAMERA_RADIUS * Math.cos(view.phi),
@@ -178,7 +187,7 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     }
     const w = Math.floor(width);
     const h = Math.floor(height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
     renderer.setSize(w, h, false);
     camera.left = -w / 2;
     camera.right = w / 2;
@@ -189,8 +198,8 @@ export function createSceneRig(container: HTMLElement): SceneRig {
       view.zoom = nextZoom;
       goal.zoom = nextZoom;
     } else {
-      goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, goal.zoom));
-      view.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, view.zoom));
+      goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number.isFinite(goal.zoom) ? goal.zoom : MIN_ZOOM));
+      view.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number.isFinite(view.zoom) ? view.zoom : goal.zoom));
     }
     applyCamera();
     return true;
@@ -202,6 +211,12 @@ export function createSceneRig(container: HTMLElement): SceneRig {
   };
 
   const stepCamera = (dt: number) => {
+    if (!Number.isFinite(goal.theta)) goal.theta = view.theta;
+    if (!Number.isFinite(goal.phi)) goal.phi = START_PHI;
+    if (!Number.isFinite(goal.zoom)) goal.zoom = view.zoom;
+    if (!Number.isFinite(goal.target.x) || !Number.isFinite(goal.target.z)) {
+      goal.target.copy(START_TARGET);
+    }
     const k = 1 - Math.pow(0.0001, dt);
     view.theta += (goal.theta - view.theta) * k;
     view.phi += (goal.phi - view.phi) * k;

@@ -898,6 +898,75 @@ button:focus-visible {
   justify-content: center;
 }
 
+/* Live Hebrew error diagnostic banner (top of screen, shown only on error) */
+.diag-banner {
+  position: fixed;
+  top: calc(8px + env(safe-area-inset-top));
+  right: calc(8px + env(safe-area-inset-right));
+  left: calc(8px + env(safe-area-inset-left));
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 13px;
+  background: rgba(124, 29, 29, 0.96);
+  border: 2px solid #fca5a5;
+  color: #ffffff;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.42);
+  pointer-events: auto;
+  direction: rtl;
+}
+
+.diag-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.diag-text strong {
+  font-weight: 900;
+  margin-left: 6px;
+}
+
+.diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.diag-reload,
+.diag-close {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0 14px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 900;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
+  pointer-events: auto;
+}
+
+.diag-reload {
+  background: #ffffff;
+  color: #7c1d1d;
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.2);
+}
+
+.diag-close {
+  padding: 0;
+  background: rgba(0, 0, 0, 0.28);
+  color: #ffffff;
+}
+
 /* Fallback & noscript */
 #fallback,
 .noscript-box {

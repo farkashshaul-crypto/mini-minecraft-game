@@ -9,19 +9,10 @@ fs.mkdirSync(SHOTS_DIR, { recursive: true });
 
 async function countCanvasColors(frameOrPage) {
   return frameOrPage.evaluate(() => {
-    const c = document.querySelector('#scene canvas');
-    if (!c || c.width === 0 || c.height === 0) return { colors: 0, w: c?.width || 0, h: c?.height || 0 };
-    const t = document.createElement('canvas');
-    t.width = 96;
-    t.height = 96;
-    const ctx = t.getContext('2d');
-    ctx.drawImage(c, 0, 0, 96, 96);
-    const data = ctx.getImageData(0, 0, 96, 96).data;
-    const buckets = new Set();
-    for (let i = 0; i < data.length; i += 4) {
-      buckets.add(`${data[i] >> 3},${data[i + 1] >> 3},${data[i + 2] >> 3}`);
+    if (window.__game && typeof window.__game.sampleColors === 'function') {
+      return window.__game.sampleColors();
     }
-    return { colors: buckets.size, w: c.width, h: c.height };
+    return { colors: 0, w: 0, h: 0 };
   });
 }
 

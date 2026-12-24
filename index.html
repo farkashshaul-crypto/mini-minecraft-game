@@ -15,6 +15,17 @@
 </head>
 <body>
   <div id="app">
+    <div id="diag-banner" class="diag-banner" hidden role="alert" aria-live="assertive">
+      <div class="diag-text">
+        <strong>שגיאה במשחק:</strong>
+        <span id="diag-reason"></span>
+      </div>
+      <div class="diag-actions">
+        <button id="btn-diag-reload" class="diag-reload" type="button">רענון</button>
+        <button id="btn-diag-close" class="diag-close" type="button" aria-label="סגירת התראה">✕</button>
+      </div>
+    </div>
+
     <div id="scene" aria-label="עולם משחק תלת-ממדי"></div>
 
     <div id="fallback" hidden role="alert"></div>
