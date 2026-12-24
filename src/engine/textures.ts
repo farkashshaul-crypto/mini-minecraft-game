@@ -782,9 +782,87 @@ function renderIsoBlockIcon(top: HTMLCanvasElement, left: HTMLCanvasElement, rig
   return c.toDataURL('image/png');
 }
 
+export const SHADE_LEVELS = [0.56, 0.66, 0.76, 0.86, 0.96, 1.05, 1.14] as const;
+
+export function isOpaqueBlock(type: BlockId): boolean {
+  return type !== 'leaves' && type !== 'glass' && type !== 'door';
+}
+
+function bakeShadedCanvases(
+  source: HTMLCanvasElement,
+  emissiveMode: 'none' | 'lantern' | 'furnace_lit',
+): HTMLCanvasElement[] {
+  const sg = source.getContext('2d')!;
+  const srcData = sg.getImageData(0, 0, SIZE, SIZE).data;
+  const out: HTMLCanvasElement[] = [];
+
+  for (let li = 0; li < SHADE_LEVELS.length; li++) {
+    const baseLevel = SHADE_LEVELS[li];
+    const c = document.createElement('canvas');
+    c.width = SIZE;
+    c.height = SIZE;
+    const g = c.getContext('2d')!;
+    const img = g.createImageData(SIZE, SIZE);
+    const dst = img.data;
+
+    for (let i = 0; i < srcData.length; i += 4) {
+      const a = srcData[i + 3];
+      if (a === 0) {
+        dst[i] = 0;
+        dst[i + 1] = 0;
+        dst[i + 2] = 0;
+        dst[i + 3] = 0;
+        continue;
+      }
+      const r = srcData[i];
+      const gr = srcData[i + 1];
+      const b = srcData[i + 2];
+      let level: number = baseLevel;
+
+      if (emissiveMode === 'lantern') {
+        if (r > 180 && gr > 110) {
+          level = Math.max(0.98, Math.min(1.08, baseLevel + 0.14));
+        }
+      } else if (emissiveMode === 'furnace_lit') {
+        if (r > 150 && gr > 65 && r > b * 2) {
+          level = Math.max(1.0, Math.min(1.12, baseLevel + 0.18));
+        }
+      }
+
+      dst[i] = clampByte(r * level);
+      dst[i + 1] = clampByte(gr * level);
+      dst[i + 2] = clampByte(b * level);
+      dst[i + 3] = a;
+    }
+
+    g.putImageData(img, 0, 0);
+    out.push(c);
+  }
+  return out;
+}
+
+function nearestShadeIndex(brightness: number): number {
+  let best = 0;
+  let bestDist = Math.abs(brightness - SHADE_LEVELS[0]);
+  for (let i = 1; i < SHADE_LEVELS.length; i++) {
+    const d = Math.abs(brightness - SHADE_LEVELS[i]);
+    if (d < bestDist) {
+      bestDist = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
 export interface AssetBank {
   materials: Record<BlockId | 'furnace_lit', THREE.Material | THREE.Material[]>;
   iconURL: Record<ItemId, string>;
+  getFaceCanvas: (
+    meshKey: BlockId | 'furnace_lit',
+    boxFaceIdx: 0 | 1 | 2 | 3 | 4 | 5,
+    brightness: number,
+  ) => HTMLCanvasElement;
+  isOpaqueBlock: (type: BlockId) => boolean;
   markNeedsUpdate: () => void;
   dispose: () => void;
 }
@@ -821,6 +899,42 @@ export function createAssetBank(): AssetBank {
     furnace_front_lit: createSurface(118, (px) => drawFurnaceFront(px, true), true, 195),
     door_front: createSurface(119, (px) => drawDoorFace(px), true, 198),
     door_side: createSurface(120, (px) => drawDoorSide(px), true, 200),
+  };
+
+  // Pre-bake 7 discrete lighting variants for each of the 20 procedural block surfaces
+  const shadedSurfaces: Record<string, HTMLCanvasElement[]> = {};
+  for (const [k, s] of Object.entries(texSets)) {
+    const emissiveMode = k === 'lantern' ? 'lantern' : k === 'furnace_front_lit' ? 'furnace_lit' : 'none';
+    shadedSurfaces[k] = bakeShadedCanvases(s.colorCanvas, emissiveMode);
+  }
+
+  // Matches Three.js BoxGeometry material order: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z (front), 5:-Z
+  const faceTexMap: Record<BlockId | 'furnace_lit', [string, string, string, string, string, string]> = {
+    grass: ['grass_side', 'grass_side', 'grass_top', 'dirt', 'grass_side', 'grass_side'],
+    dirt: ['dirt', 'dirt', 'dirt', 'dirt', 'dirt', 'dirt'],
+    stone: ['stone', 'stone', 'stone', 'stone', 'stone', 'stone'],
+    log: ['log_side', 'log_side', 'log_top', 'log_top', 'log_side', 'log_side'],
+    leaves: ['leaves', 'leaves', 'leaves', 'leaves', 'leaves', 'leaves'],
+    coal_ore: ['coal_ore', 'coal_ore', 'coal_ore', 'coal_ore', 'coal_ore', 'coal_ore'],
+    iron_ore: ['iron_ore', 'iron_ore', 'iron_ore', 'iron_ore', 'iron_ore', 'iron_ore'],
+    sand: ['sand', 'sand', 'sand', 'sand', 'sand', 'sand'],
+    planks: ['planks', 'planks', 'planks', 'planks', 'planks', 'planks'],
+    glass: ['glass', 'glass', 'glass', 'glass', 'glass', 'glass'],
+    lantern: ['lantern', 'lantern', 'lantern', 'lantern', 'lantern', 'lantern'],
+    table: ['table_side', 'table_side', 'table_top', 'planks', 'table_side', 'table_side'],
+    furnace: ['furnace_side', 'furnace_side', 'furnace_side', 'furnace_side', 'furnace_front', 'furnace_side'],
+    furnace_lit: ['furnace_side', 'furnace_side', 'furnace_side', 'furnace_side', 'furnace_front_lit', 'furnace_side'],
+    door: ['door_side', 'door_side', 'door_side', 'door_side', 'door_front', 'door_front'],
+  };
+
+  const getFaceCanvas = (
+    meshKey: BlockId | 'furnace_lit',
+    boxFaceIdx: 0 | 1 | 2 | 3 | 4 | 5,
+    brightness: number,
+  ): HTMLCanvasElement => {
+    const texKey = faceTexMap[meshKey][boxFaceIdx];
+    const variants = shadedSurfaces[texKey];
+    return variants[nearestShadeIndex(brightness)];
   };
 
   const std = (key: string, opts?: THREE.MeshStandardMaterialParameters): THREE.MeshStandardMaterial => {
@@ -955,5 +1069,5 @@ export function createAssetBank(): AssetBank {
     }
   };
 
-  return { materials, iconURL, markNeedsUpdate, dispose };
+  return { materials, iconURL, getFaceCanvas, isOpaqueBlock, markNeedsUpdate, dispose };
 }

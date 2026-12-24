@@ -69,6 +69,7 @@ const classicScript = `<script>
   }
   window.addEventListener("error", function(ev) {
     var reason = (ev && ev.error && ev.error.message) ? ev.error.message : (ev && ev.message ? ev.message : "שגיאת הרצה בדפדפן");
+    if (/ResizeObserver loop/i.test(String(reason))) return;
     __showEmergencyDiag(reason);
   });
   window.addEventListener("unhandledrejection", function(ev) {

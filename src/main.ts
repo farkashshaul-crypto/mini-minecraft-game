@@ -7,6 +7,7 @@ import type { BlockId, FurnaceState, GameMode, ItemId, WorldCell } from './types
 import { BLOCK_IDS, ITEMS, getPickaxeTier, requiredPickaxeName } from './data/items.ts';
 import { RECIPES } from './data/recipes.ts';
 import { createAssetBank } from './engine/textures.ts';
+import type { CanvasRenderState, RenderChipItem } from './engine/canvas3d.ts';
 import {
   MAX_POLAR,
   MAX_ZOOM,
@@ -78,7 +79,7 @@ function boot(): void {
     return;
   }
 
-  const showWebGLFallback = (message: string, err?: unknown) => {
+  const showFatalFallback = (message: string, err?: unknown) => {
     fallbackEl.innerHTML = '';
     const msg = document.createElement('div');
     msg.textContent = message;
@@ -94,19 +95,17 @@ function boot(): void {
     }
   };
 
+  const assets = createAssetBank();
+  const underClusters = generateUndersideClusters();
+
   let rig: ReturnType<typeof createSceneRig>;
   try {
-    rig = createSceneRig(sceneWrap);
-    if (!rig.renderer.getContext()) {
-      showWebGLFallback('הדפדפן לא הצליח להפעיל תצוגה תלת-ממדית. נסו לרענן את התצוגה.', 'הקשר גרפי לא זמין');
-      return;
-    }
+    rig = createSceneRig(sceneWrap, assets, underClusters);
   } catch (err) {
-    showWebGLFallback('הדפדפן לא תומך בתלת-ממד. נסו לפתוח בדפדפן כרום או ספארי מעודכנים.', err);
+    showFatalFallback('הדפדפן לא הצליח להפעיל תצוגת תלת-ממד. נסו לרענן או לפתוח בכרום/ספארי מעודכנים.', err);
     return;
   }
 
-  const assets = createAssetBank();
   const audio = new GameAudio();
 
   // ------- Game State -------
@@ -123,7 +122,11 @@ function boot(): void {
   let userAdjustedZoom = false;
   let springs: SpringAnim[] = [];
   let flashTimer = 0;
+  let flashKey: string | null = null;
   let hoverKey: string | null = null;
+  let highlightKey: string | null = null;
+  let highlightNormal: THREE.Vector3 | null = null;
+  let highlightOpacity = 0.24;
   let lastCrackleAt = 0;
 
   const persist = () => {
@@ -164,7 +167,6 @@ function boot(): void {
   // Organic non-raycasted tapered voxel underside
   const underGroup = new THREE.Group();
   const underGeo = new THREE.BoxGeometry(1, 1, 1);
-  const underClusters = generateUndersideClusters();
   for (const c of underClusters) {
     const mat = assets.materials[c.kind];
     const m = new THREE.Mesh(underGeo, mat);
@@ -307,7 +309,8 @@ function boot(): void {
       peelFrame.visible = false;
     }
 
-    rig.renderer.shadowMap.needsUpdate = true;
+    rig.scene.updateMatrixWorld(true);
+    rig.markShadowsDirty();
     worldDirty = false;
   };
 
@@ -375,6 +378,8 @@ function boot(): void {
     );
     hlFace.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
     hlFace.visible = true;
+    highlightKey = key;
+    highlightNormal = normal.clone();
   };
 
   const flashBlock = (key: string, normal?: THREE.Vector3) => {
@@ -383,6 +388,7 @@ function boot(): void {
     flashCube.position.set(wx, wy, wz);
     flashCube.visible = true;
     flashTimer = 0.16;
+    flashKey = key;
     if (normal) showSelectionOutline(key, normal);
   };
 
@@ -449,7 +455,7 @@ function boot(): void {
 
   const projectToScreen = (wx: number, wy: number, wz: number): { x: number; y: number } => {
     const v = new THREE.Vector3(wx, wy, wz).project(rig.camera);
-    const rect = rig.renderer.domElement.getBoundingClientRect();
+    const rect = rig.canvas.getBoundingClientRect();
     return {
       x: rect.left + ((v.x + 1) / 2) * rect.width,
       y: rect.top + ((1 - v.y) / 2) * rect.height,
@@ -471,7 +477,7 @@ function boot(): void {
   const ndc = new THREE.Vector2();
 
   const pickAt = (clientX: number, clientY: number): PickHit | null => {
-    const rect = rig.renderer.domElement.getBoundingClientRect();
+    const rect = rig.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     ndc.set(
       ((clientX - rect.left) / rect.width) * 2 - 1,
@@ -727,7 +733,7 @@ function boot(): void {
   };
 
   // ------- Touch & Mouse Camera Controls (Bulletproof iPad mini Safari / Chrome) -------
-  const canvas = rig.renderer.domElement;
+  let canvas = rig.canvas;
   interface PtrState {
     x: number;
     y: number;
@@ -740,6 +746,7 @@ function boot(): void {
   }
   const ptrs = new Map<number, PtrState>();
   let gesture: { pinch: boolean; moved: boolean; d: number; mx: number; my: number } | null = null;
+  let contextLossFallbackTimer: number | null = null;
 
   const safeSetPointerCapture = (pointerId: number) => {
     try {
@@ -791,7 +798,7 @@ function boot(): void {
     rig.goal.target.z = Math.max(-7, Math.min(7, rig.goal.target.z));
   };
 
-  canvas.addEventListener('pointerdown', (e) => {
+  const onPointerDown = (e: PointerEvent) => {
     try {
       audio.unlock();
       const now = performance.now();
@@ -821,9 +828,9 @@ function boot(): void {
       gesture = null;
       reportDiagnosticError(err, 'שגיאת מגע בהתחלת לחיצה');
     }
-  });
+  };
 
-  canvas.addEventListener('pointermove', (e) => {
+  const onPointerMove = (e: PointerEvent) => {
     try {
       const p = ptrs.get(e.pointerId);
       if (!p || !gesture) {
@@ -834,6 +841,8 @@ function boot(): void {
             showSelectionOutline(hit.key, hit.normal);
           } else {
             hoverKey = null;
+            highlightKey = null;
+            highlightNormal = null;
             hlWire.visible = false;
             hlFace.visible = false;
           }
@@ -881,7 +890,7 @@ function boot(): void {
       gesture = null;
       reportDiagnosticError(err, 'שגיאת מגע בזמן גרירה');
     }
-  });
+  };
 
   const endPointer = (e: PointerEvent) => {
     try {
@@ -931,50 +940,95 @@ function boot(): void {
     }
   };
 
-  canvas.addEventListener('pointerup', endPointer);
-  canvas.addEventListener('pointercancel', endPointer);
+  const onContextMenu = (e: MouseEvent) => e.preventDefault();
+  const onTouchMove = (e: TouchEvent) => e.preventDefault();
+  const onWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    userAdjustedZoom = true;
+    rig.goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, rig.goal.zoom * Math.exp(-e.deltaY * 0.0014)));
+  };
+  const onGesturePrevent = (e: Event) => e.preventDefault();
+
+  const onWebGLContextLost = (e: Event) => {
+    e.preventDefault();
+    contextLost = true;
+    if (contextLossFallbackTimer !== null) window.clearTimeout(contextLossFallbackTimer);
+    contextLossFallbackTimer = window.setTimeout(() => {
+      contextLossFallbackTimer = null;
+      if (!contextLost || rig.backend !== 'webgl') return;
+      const oldCanvas = canvas;
+      const nextCanvas = rig.switchToCanvas2D();
+      if (nextCanvas) {
+        unbindCanvasListeners(oldCanvas);
+        canvas = nextCanvas;
+        bindCanvasListeners(canvas);
+        resetAllPointers();
+        contextLost = false;
+        fallbackEl.hidden = true;
+        worldDirty = true;
+        syncResize(true);
+      }
+    }, 1200);
+  };
+
+  const onWebGLContextRestored = () => {
+    if (contextLossFallbackTimer !== null) {
+      window.clearTimeout(contextLossFallbackTimer);
+      contextLossFallbackTimer = null;
+    }
+    contextLost = false;
+    fallbackEl.hidden = true;
+    assets.markNeedsUpdate();
+    rig.markTexturesNeedsUpdate();
+    worldDirty = true;
+    syncResize(true);
+  };
+
+  const bindCanvasListeners = (target: HTMLCanvasElement) => {
+    target.addEventListener('pointerdown', onPointerDown);
+    target.addEventListener('pointermove', onPointerMove);
+    target.addEventListener('pointerup', endPointer);
+    target.addEventListener('pointercancel', endPointer);
+    target.addEventListener('contextmenu', onContextMenu);
+    // Prevent touch-orbit drags from scrolling or pulling the outer iPadOS container
+    target.addEventListener('touchmove', onTouchMove, { passive: false });
+    target.addEventListener('wheel', onWheel, { passive: false });
+    // Prevent Safari pinch-page zoom gestures over canvas
+    target.addEventListener('gesturestart', onGesturePrevent);
+    target.addEventListener('gesturechange', onGesturePrevent);
+    target.addEventListener('webglcontextlost', onWebGLContextLost, false);
+    target.addEventListener('webglcontextrestored', onWebGLContextRestored, false);
+  };
+
+  const unbindCanvasListeners = (target: HTMLCanvasElement) => {
+    target.removeEventListener('pointerdown', onPointerDown);
+    target.removeEventListener('pointermove', onPointerMove);
+    target.removeEventListener('pointerup', endPointer);
+    target.removeEventListener('pointercancel', endPointer);
+    target.removeEventListener('contextmenu', onContextMenu);
+    target.removeEventListener('touchmove', onTouchMove);
+    target.removeEventListener('wheel', onWheel);
+    target.removeEventListener('gesturestart', onGesturePrevent);
+    target.removeEventListener('gesturechange', onGesturePrevent);
+    target.removeEventListener('webglcontextlost', onWebGLContextLost, false);
+    target.removeEventListener('webglcontextrestored', onWebGLContextRestored, false);
+  };
+
+  bindCanvasListeners(canvas);
   window.addEventListener('pointerup', endPointer);
   window.addEventListener('pointercancel', endPointer);
   window.addEventListener('touchend', clearLingeringTouchPointers, { passive: true });
   window.addEventListener('touchcancel', clearLingeringTouchPointers, { passive: true });
   window.addEventListener('blur', resetAllPointers);
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  // Prevent touch-orbit drags from scrolling or pulling the outer iPadOS container
-  canvas.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
-  canvas.addEventListener(
-    'wheel',
-    (e) => {
-      e.preventDefault();
-      userAdjustedZoom = true;
-      rig.goal.zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, rig.goal.zoom * Math.exp(-e.deltaY * 0.0014)));
-    },
-    { passive: false },
-  );
-  // Prevent Safari pinch-page zoom gestures over canvas
-  canvas.addEventListener('gesturestart', (e) => e.preventDefault());
-  canvas.addEventListener('gesturechange', (e) => e.preventDefault());
 
-  // ------- WebGL Context Loss & Restoration (iPadOS WKWebView suspend/resize) -------
-  canvas.addEventListener(
-    'webglcontextlost',
-    (e) => {
-      e.preventDefault();
-      contextLost = true;
-    },
-    false,
-  );
-  canvas.addEventListener(
-    'webglcontextrestored',
-    () => {
-      contextLost = false;
-      fallbackEl.hidden = true;
-      assets.markNeedsUpdate();
-      rig.markTexturesNeedsUpdate();
-      worldDirty = true;
-      syncResize(true);
-    },
-    false,
-  );
+  const onPageHide = () => {
+    if (contextLossFallbackTimer !== null) {
+      window.clearTimeout(contextLossFallbackTimer);
+      contextLossFallbackTimer = null;
+    }
+    rig.releaseContext();
+  };
+  window.addEventListener('pagehide', onPageHide);
 
   // ------- Restore Saved State or Generate Starter Island -------
   const saved = loadGameState();
@@ -1003,6 +1057,42 @@ function boot(): void {
   hud.renderHotbar(inv, selected);
   worldDirty = true;
 
+  const springSnapshots: Array<{ key: string; scale: number }> = [];
+  const chipSnapshots: RenderChipItem[] = [];
+  const buildRenderState = (timeSec: number): CanvasRenderState => {
+    springSnapshots.length = 0;
+    for (let i = 0; i < springs.length; i++) {
+      const s = springs[i];
+      springSnapshots.push({ key: s.key, scale: springScale(s.elapsed / s.duration) });
+    }
+    chipSnapshots.length = 0;
+    for (let i = 0; i < chips.length; i++) {
+      const c = chips[i];
+      chipSnapshots.push({
+        x: c.pos.x,
+        y: c.pos.y,
+        z: c.pos.z,
+        size: 0.16 * Math.min(1, c.life * 2.6),
+        color: c.color,
+      });
+    }
+    return {
+      world,
+      springs: springSnapshots,
+      chips: chipSnapshots,
+      lightPositions,
+      cutoffY: getCutoffY(),
+      peelLevel,
+      furnaceActive: furnaceState.active,
+      dustPositions: rig.getDustPositions(),
+      highlightKey,
+      highlightNormal,
+      highlightOpacity,
+      flashKey,
+      timeSec,
+    };
+  };
+
   // ------- ResizeObserver & Immediate Synchronous Re-Render -------
   let lastSizeKey = '';
   const syncResize = (forceRender = false) => {
@@ -1014,9 +1104,9 @@ function boot(): void {
     if (changed || forceRender) {
       lastSizeKey = sizeKey;
       const resized = rig.resize(cw, ch, !userAdjustedZoom);
-      if (resized && !contextLost) {
+      if (resized && !contextLost && !document.hidden) {
         if (worldDirty) rebuildWorldMeshes();
-        rig.renderer.render(rig.scene, rig.camera);
+        rig.renderFrame(buildRenderState(performance.now() * 0.001));
       }
     }
   };
@@ -1041,8 +1131,13 @@ function boot(): void {
     const camDt = Math.min(0.25, rawDt);
     lastTime = now;
     const tSec = now * 0.001;
-    frames++;
 
+    if (document.hidden) {
+      requestAnimationFrame(loop);
+      return;
+    }
+
+    frames++;
     syncResize(false);
 
     if (contextLost || sceneWrap.clientWidth < 8 || sceneWrap.clientHeight < 8) {
@@ -1077,20 +1172,26 @@ function boot(): void {
     if (flashTimer > 0) {
       flashTimer -= dt;
       flashCube.visible = flashTimer > 0;
-      if (flashTimer <= 0 && !hoverKey) {
-        hlWire.visible = false;
-        hlFace.visible = false;
+      if (flashTimer <= 0) {
+        flashKey = null;
+        if (!hoverKey) {
+          highlightKey = null;
+          highlightNormal = null;
+          hlWire.visible = false;
+          hlFace.visible = false;
+        }
       }
     } else if (hlFace.visible) {
+      highlightOpacity = 0.16 + Math.sin(tSec * 5.2) * 0.08;
       const mat = hlFace.material as THREE.MeshBasicMaterial;
-      mat.opacity = 0.16 + Math.sin(tSec * 5.2) * 0.08;
+      mat.opacity = highlightOpacity;
     }
 
     if (chips.length > 0 || chipMesh.count > 0) {
       updateChips(dt);
     }
 
-    rig.renderer.render(rig.scene, rig.camera);
+    rig.renderFrame(buildRenderState(tSec));
     requestAnimationFrame(loop);
   };
 
@@ -1101,6 +1202,9 @@ function boot(): void {
   (window as unknown as Record<string, unknown>).__game = {
     inv,
     world,
+    get backend() {
+      return rig.backend;
+    },
     get grid() {
       return crafting.grid;
     },
@@ -1148,19 +1252,14 @@ function boot(): void {
       );
     },
     get gpuConfig() {
-      const attrs = rig.renderer.getContext()?.getContextAttributes();
-      return {
-        pixelRatio: rig.renderer.getPixelRatio(),
-        preserveDrawingBuffer: Boolean(attrs?.preserveDrawingBuffer),
-        shadowMapSize: [rig.sunLight.shadow.mapSize.x, rig.sunLight.shadow.mapSize.y],
-      };
+      return rig.getGpuConfig();
     },
     sampleColors() {
       if (!contextLost && sceneWrap.clientWidth >= 8 && sceneWrap.clientHeight >= 8) {
         if (worldDirty) rebuildWorldMeshes();
-        rig.renderer.render(rig.scene, rig.camera);
+        rig.renderFrame(buildRenderState(performance.now() * 0.001));
       }
-      const c = rig.renderer.domElement;
+      const c = rig.canvas;
       if (!c || c.width === 0 || c.height === 0) return { colors: 0, w: c?.width || 0, h: c?.height || 0 };
       const t = document.createElement('canvas');
       t.width = 96;
@@ -1193,6 +1292,11 @@ function boot(): void {
       };
     },
     dispose() {
+      if (contextLossFallbackTimer !== null) {
+        window.clearTimeout(contextLossFallbackTimer);
+        contextLossFallbackTimer = null;
+      }
+      unbindCanvasListeners(canvas);
       resizeObserver?.disconnect();
       window.removeEventListener('resize', onViewportResize);
       window.visualViewport?.removeEventListener('resize', onViewportResize);
@@ -1201,6 +1305,7 @@ function boot(): void {
       window.removeEventListener('touchend', clearLingeringTouchPointers);
       window.removeEventListener('touchcancel', clearLingeringTouchPointers);
       window.removeEventListener('blur', resetAllPointers);
+      window.removeEventListener('pagehide', onPageHide);
       assets.dispose();
       rig.dispose();
     },

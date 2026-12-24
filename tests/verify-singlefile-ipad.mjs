@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium } from 'playwright';
+import { chromium, webkit } from 'playwright';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const ARTIFACT_DIR =
@@ -56,15 +56,38 @@ async function findTappableBlock(page, type) {
       list.push({ k, x, y, z });
     }
     list.sort((a, b) => b.y - a.y);
+    const offsets = [-3, 0, 3];
     for (const item of list) {
       for (const n of dirs) {
         const s = g.screenOf(item.x, item.y, item.z, n);
-        if (s.x < 12 || s.x > window.innerWidth - 12 || s.y < 68 || s.y > barTop - 10) continue;
-        const el = document.elementFromPoint(s.x, s.y);
+        const ix = Math.round(s.x);
+        const iy = Math.round(s.y);
+        if (ix < 15 || ix > window.innerWidth - 15 || iy < 71 || iy > barTop - 13) continue;
+        const el = document.elementFromPoint(ix, iy);
         if (!el || el.tagName !== 'CANVAS') continue;
-        const hit = g.pickAt(s.x, s.y);
-        if (hit && hit.key === item.k && hit.normal[0] === n[0] && hit.normal[1] === n[1] && hit.normal[2] === n[2]) {
-          return { x: s.x, y: s.y, key: item.k };
+        const centerHit = g.pickAt(ix, iy);
+        if (
+          !centerHit ||
+          centerHit.key !== item.k ||
+          centerHit.normal[0] !== n[0] ||
+          centerHit.normal[1] !== n[1] ||
+          centerHit.normal[2] !== n[2]
+        ) {
+          continue;
+        }
+        let clear = true;
+        for (const ox of offsets) {
+          for (const oy of offsets) {
+            const h = g.pickAt(ix + ox, iy + oy);
+            if (!h || h.key !== item.k) {
+              clear = false;
+              break;
+            }
+          }
+          if (!clear) break;
+        }
+        if (clear) {
+          return { x: ix, y: iy, key: item.k };
         }
       }
     }
@@ -95,17 +118,20 @@ async function findTappableBlock(page, type) {
     check(`${label}: 0 external src/href dependencies`, !/\b(?:src|href)\s*=\s*["'](?!data:|#)[^"']+["']/i.test(beforeScript));
   }
 
-  const serverProc = await startHttpServer(4179);
-  const browser = await chromium.launch({
-    args: [
-      '--use-gl=angle',
-      '--use-angle=swiftshader',
-      '--enable-unsafe-swiftshader',
-      '--disable-dev-shm-usage',
-    ],
-  });
+  const FALLBACK_ONLY = process.argv.includes('--fallback-only');
+  const serverProc = FALLBACK_ONLY ? null : await startHttpServer(4179);
+  const browser = FALLBACK_ONLY
+    ? null
+    : await chromium.launch({
+        args: [
+          '--use-gl=angle',
+          '--use-angle=swiftshader',
+          '--enable-unsafe-swiftshader',
+          '--disable-dev-shm-usage',
+        ],
+      });
 
-  try {
+  if (!FALLBACK_ONLY) try {
     const targets = [
       { modeName: 'LOCAL_FILE_OFFLINE', url: 'file://' + SINGLE_FILE_PATH, offline: true },
       { modeName: 'HTTP_WEB_SERVER', url: 'http://127.0.0.1:4179/', offline: false },
@@ -279,7 +305,43 @@ async function findTappableBlock(page, type) {
       }
     }
 
-    // --- Requirement 4: Live On-Screen Hebrew Diagnostic Error Bar Verification ---
+    // --- Partial WebGL restriction: WebGL2 & high-performance blocked, bare WebGL1 allowed ---
+    {
+      const ctx = await browser.newContext({
+        viewport: { width: 744, height: 1133 },
+        hasTouch: true,
+        isMobile: true,
+        deviceScaleFactor: 2,
+      });
+      await ctx.addInitScript(() => {
+        const orig = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+          if (type === 'webgl2') return null;
+          if (attrs && attrs.powerPreference === 'high-performance') return null;
+          return orig.call(this, type, attrs);
+        };
+      });
+      const page = await ctx.newPage();
+      const errs = [];
+      page.on('console', (m) => { if (m.type() === 'error') errs.push(m.text()); });
+      page.on('pageerror', (e) => errs.push(String(e)));
+      await page.goto('file://' + SINGLE_FILE_PATH, { waitUntil: 'load', timeout: 30000 });
+      await page.waitForFunction(() => window.__game && window.__game.frames > 6, null, { polling: 250, timeout: 30000 });
+      const st = await page.evaluate(() => ({
+        backend: window.__game.backend,
+        diagHidden: document.getElementById('diag-banner')?.hidden,
+        fallbackHidden: document.getElementById('fallback')?.hidden,
+        sample: window.__game.sampleColors(),
+      }));
+      check(
+        'Partial WebGL restriction (no WebGL2 / high-perf) recovers onto WebGL1 cleanly',
+        st.backend === 'webgl' && st.diagHidden === true && st.fallbackHidden === true && st.sample.colors > 80 && errs.length === 0,
+        { st, errs },
+      );
+      await ctx.close();
+    }
+
+    // --- Requirement 4: Live On-Screen Hebrew Diagnostic Error Bar & ResizeObserver loop filter ---
     {
       const ctx = await browser.newContext({
         viewport: { width: 744, height: 1133 },
@@ -291,6 +353,23 @@ async function findTappableBlock(page, type) {
       const page = await ctx.newPage();
       await page.goto('file://' + SINGLE_FILE_PATH, { waitUntil: 'load' });
       await page.waitForFunction(() => window.__game && window.__game.frames > 10, null, { timeout: 30000 });
+
+      // Benign ResizeObserver loop notification must NOT trigger error bar
+      await page.evaluate(() => {
+        window.dispatchEvent(
+          new ErrorEvent('error', {
+            message: 'ResizeObserver loop completed with undelivered notifications.',
+          }),
+        );
+        window.dispatchEvent(
+          new ErrorEvent('error', {
+            message: 'ResizeObserver loop limit exceeded',
+          }),
+        );
+      });
+      await page.waitForTimeout(80);
+      const ignoredRo = await page.evaluate(() => document.getElementById('diag-banner').hidden);
+      check('Benign ResizeObserver loop notifications stay suppressed', ignoredRo === true);
 
       // Trigger a synthetic runtime error event and verify top Hebrew diagnostic alert bar
       await page.evaluate(() => {
@@ -348,9 +427,209 @@ async function findTappableBlock(page, type) {
       await ctx.close();
     }
   } finally {
-    await browser.close();
-    serverProc.kill('SIGTERM');
+    await browser?.close();
   }
+
+  // --- Exact photo-1.jpg Reproduction: WebGL Completely Blocked -> Canvas2D 3D Fallback (Chromium + WebKit) ---
+  const engines = [
+    { name: 'chromium', launcher: chromium, launchOpts: { args: ['--disable-dev-shm-usage'] } },
+    {
+      name: 'webkit',
+      launcher: webkit,
+      launchOpts: fs.existsSync('/opt/ms-playwright/webkit-2388/pw_run.sh')
+        ? { executablePath: '/opt/ms-playwright/webkit-2388/pw_run.sh' }
+        : {},
+    },
+  ];
+
+  for (const engine of engines) {
+    let engBrowser;
+    try {
+      engBrowser = await engine.launcher.launch(engine.launchOpts);
+    } catch (err) {
+      check(`Launch ${engine.name} for WebGL-blocked fallback suite`, false, String(err));
+      continue;
+    }
+    try {
+      for (const [w, h] of [
+        [1133, 712],
+        [744, 1133],
+        [560, 712],
+      ]) {
+        const ctx = await engBrowser.newContext({
+          viewport: { width: w, height: h },
+          hasTouch: true,
+          isMobile: true,
+          deviceScaleFactor: 2,
+          userAgent:
+            'Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+        });
+
+        // Block ALL WebGL contexts AND throw on setPointerCapture to match photo-1.jpg iPadOS preview
+        await ctx.addInitScript(() => {
+          const origGetCtx = HTMLCanvasElement.prototype.getContext;
+          HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+            if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') {
+              return null;
+            }
+            return origGetCtx.call(this, type, attrs);
+          };
+          const origCapture = Element.prototype.setPointerCapture;
+          window.__captureThrows = 0;
+          Element.prototype.setPointerCapture = function (id) {
+            if (this && this.tagName === 'CANVAS') {
+              window.__captureThrows++;
+              throw new DOMException('Simulated iPadOS Touch PointerCapture Failure', 'NotFoundError');
+            }
+            return origCapture.call(this, id);
+          };
+        });
+
+        const page = await ctx.newPage();
+        const consoleErrors = [];
+        const pageErrors = [];
+        page.on('console', (m) => {
+          if (m.type() === 'error') consoleErrors.push(m.text());
+        });
+        page.on('pageerror', (e) => pageErrors.push(String(e)));
+
+        const tag = `WEBGL_BLOCKED_${engine.name.toUpperCase()} ${w}×${h}`;
+        await page.goto('file://' + SINGLE_FILE_PATH, { waitUntil: 'load', timeout: 30000 });
+        await page.waitForFunction(() => window.__game && window.__game.frames > 6, null, {
+          polling: 250,
+          timeout: 30000,
+        });
+        await page.waitForTimeout(250);
+
+        const state = await page.evaluate(() => ({
+          backend: window.__game.backend,
+          diagHidden: document.getElementById('diag-banner')?.hidden,
+          fallbackHidden: document.getElementById('fallback')?.hidden,
+          gpu: window.__game.gpuConfig,
+          sample: window.__game.sampleColors(),
+        }));
+        check(
+          `${tag}: seamless canvas2d fallback with 0 error banner & >80 rendered colors`,
+          state.backend === 'canvas2d' &&
+            state.diagHidden === true &&
+            state.fallbackHidden === true &&
+            state.gpu.pixelRatio === 1.5 &&
+            state.gpu.preserveDrawingBuffer === false &&
+            state.gpu.shadowMapSize[0] === 1024 &&
+            state.sample.colors > 80,
+          state,
+        );
+
+        await page.screenshot({ path: path.join(SHOTS_DIR, `fallback_canvas2d_${engine.name}_${w}x${h}.png`) });
+
+        // 2-finger pinch + coincident touch
+        await page.evaluate(() => {
+          const c = document.querySelector('#scene canvas');
+          const fire = (type, id, x, y, primary) => {
+            c.dispatchEvent(
+              new PointerEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                pointerId: id,
+                pointerType: 'touch',
+                isPrimary: primary,
+                clientX: x,
+                clientY: y,
+              }),
+            );
+          };
+          fire('pointerdown', 51, 260, 260, true);
+          fire('pointerdown', 52, 260, 260, false);
+          fire('pointermove', 51, 220, 250, true);
+          fire('pointermove', 52, 310, 270, false);
+          fire('pointerup', 52, 310, 270, false);
+          fire('pointerup', 51, 220, 250, true);
+        });
+        await page.waitForTimeout(160);
+
+        await page.locator('#btn-reset').tap();
+        await page.waitForFunction(() => window.__game && window.__game.cameraSettled, null, {
+          polling: 250,
+          timeout: 25000,
+        });
+
+        // Mine oak log
+        const logTarget = await findTappableBlock(page, 'log');
+        if (logTarget) {
+          await page.touchscreen.tap(logTarget.x, logTarget.y);
+          await page.waitForTimeout(220);
+        }
+        const logCount = await page.evaluate(() => window.__game.inv.log || 0);
+        check(`${tag}: short tap mines oak log`, logCount >= 1, { logCount, logTarget });
+
+        // Place block
+        await page.locator('#hotbar .slot[data-item="log"]').tap();
+        const sizeBefore = await page.evaluate(() => window.__game.world.size);
+        const grassTarget = await findTappableBlock(page, 'grass');
+        if (grassTarget) {
+          await page.touchscreen.tap(grassTarget.x, grassTarget.y);
+          await page.waitForTimeout(220);
+        }
+        const sizeAfter = await page.evaluate(() => window.__game.world.size);
+        check(`${tag}: short tap places block`, sizeAfter === sizeBefore + 1, { before: sizeBefore, after: sizeAfter });
+
+        // 1-finger orbit drag
+        const thBefore = await page.evaluate(() => window.__game.view.theta);
+        await page.mouse.move(w / 2, h / 3);
+        await page.mouse.down();
+        await page.mouse.move(w / 2 + 85, h / 3, { steps: 6 });
+        await page.mouse.up();
+        await page.waitForTimeout(180);
+        const thAfter = await page.evaluate(() => window.__game.view.theta);
+        check(`${tag}: 1-finger drag orbits smoothly`, Math.abs(thAfter - thBefore) > 0.05);
+
+        // Layer peel
+        await page.locator('#btn-peel').tap();
+        await page.waitForTimeout(160);
+        const peelOn = await page.evaluate(() => window.__game.peelLevel);
+        if (w === 1133 && engine.name === 'chromium') {
+          await page.screenshot({ path: path.join(SHOTS_DIR, `fallback_canvas2d_peel_${engine.name}_${w}x${h}.png`) });
+        }
+        await page.locator('#peel-badge').tap();
+        await page.waitForTimeout(120);
+        const peelOff = await page.evaluate(() => window.__game.peelLevel);
+        check(`${tag}: layer peel toggles on and resets`, peelOn === 1 && peelOff === 0, { peelOn, peelOff });
+
+        // 3x3 Crafting via green Recipe Book (mine 1 extra log first if we placed the first one!)
+        if ((await page.evaluate(() => window.__game.inv.log || 0)) < 1) {
+          await page.locator('#btn-mine').tap();
+          await page.locator('#btn-reset').tap();
+          await page.waitForFunction(() => window.__game && window.__game.cameraSettled, null, {
+            polling: 250,
+            timeout: 25000,
+          });
+          const logTarget2 = await findTappableBlock(page, 'log');
+          if (logTarget2) {
+            await page.touchscreen.tap(logTarget2.x, logTarget2.y);
+            await page.waitForTimeout(200);
+          }
+        }
+        await page.locator('#btn-craft').tap();
+        await page.waitForTimeout(180);
+        await page.locator('#book-list .recipe.ready[data-r="planks"]').tap();
+        await page.waitForTimeout(180);
+        await page.locator('#out').tap();
+        await page.waitForTimeout(150);
+        const planks = await page.evaluate(() => window.__game.inv.planks || 0);
+        check(`${tag}: 3x3 crafting table crafts planks via green Recipe Book`, planks >= 4, { planks });
+        await page.locator('#btn-craft-close').tap();
+
+        check(`${tag}: 0 console errors`, consoleErrors.length === 0, consoleErrors);
+        check(`${tag}: 0 page errors`, pageErrors.length === 0, pageErrors);
+
+        await ctx.close();
+      }
+    } finally {
+      await engBrowser.close();
+    }
+  }
+
+  serverProc?.kill('SIGTERM');
 
   console.log(
     failed === 0

@@ -92,6 +92,8 @@ export function installGlobalDiagnostics(): void {
   }
 
   window.addEventListener('error', (event: ErrorEvent) => {
+    const rawMsg = event.message || (event.error instanceof Error ? event.error.message : '');
+    if (/ResizeObserver loop/i.test(rawMsg)) return;
     wireBannerButtons();
     const detail = event.error ?? (event.message || 'כשל בלתי צפוי בזמן הריצה');
     const loc = event.lineno ? ` [שורה ${event.lineno}]` : '';

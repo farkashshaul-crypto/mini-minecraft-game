@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import type { AssetBank } from './textures.ts';
+import type { UnderCluster } from '../game/worldGen.ts';
+import { CanvasVoxelRenderer, type CanvasRenderState } from './canvas3d.ts';
+
+export type RenderBackend = 'webgl' | 'canvas2d';
 
 export interface CameraGoal {
   theta: number;
@@ -44,41 +49,151 @@ function createSkyGradientTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+interface WebGLRung {
+  name: 'webgl2' | 'webgl' | 'experimental-webgl';
+  attrs?: WebGLContextAttributes;
+}
+
+const WEBGL_LADDER: readonly WebGLRung[] = [
+  {
+    name: 'webgl2',
+    attrs: {
+      antialias: true,
+      alpha: false,
+      depth: true,
+      stencil: false,
+      powerPreference: 'default',
+      preserveDrawingBuffer: false,
+    },
+  },
+  {
+    name: 'webgl2',
+    attrs: {
+      antialias: false,
+      alpha: false,
+      depth: true,
+      stencil: false,
+      powerPreference: 'low-power',
+      preserveDrawingBuffer: false,
+    },
+  },
+  { name: 'webgl2' },
+  {
+    name: 'webgl',
+    attrs: {
+      antialias: false,
+      alpha: false,
+      depth: true,
+      stencil: false,
+      powerPreference: 'low-power',
+      preserveDrawingBuffer: false,
+    },
+  },
+  { name: 'webgl' },
+  { name: 'experimental-webgl' },
+];
+
+function tryCreateWebGLRenderer(container: HTMLElement): THREE.WebGLRenderer | null {
+  for (let i = 0; i < WEBGL_LADDER.length; i++) {
+    const rung = WEBGL_LADDER[i];
+    const canvas = document.createElement('canvas');
+    container.appendChild(canvas);
+    let gl: RenderingContext | null = null;
+    try {
+      gl = rung.attrs ? canvas.getContext(rung.name, rung.attrs) : canvas.getContext(rung.name);
+      if (gl && typeof (gl as WebGLRenderingContext).isContextLost === 'function' && (gl as WebGLRenderingContext).isContextLost()) {
+        gl = null;
+      }
+      if (!gl) {
+        canvas.remove();
+        continue;
+      }
+      const renderer = new THREE.WebGLRenderer({
+        canvas,
+        context: gl as WebGLRenderingContext,
+        antialias: Boolean(rung.attrs?.antialias),
+        alpha: false,
+        preserveDrawingBuffer: false,
+      });
+      return renderer;
+    } catch {
+      try {
+        canvas.remove();
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+  return null;
+}
+
 export interface SceneRig {
-  renderer: THREE.WebGLRenderer;
-  scene: THREE.Scene;
-  camera: THREE.OrthographicCamera;
-  sunLight: THREE.DirectionalLight;
-  view: CameraGoal;
-  goal: CameraGoal;
-  pointLights: THREE.PointLight[];
-  dustMotes: THREE.Points;
+  readonly backend: RenderBackend;
+  readonly canvas: HTMLCanvasElement;
+  readonly renderer: THREE.WebGLRenderer | null;
+  readonly scene: THREE.Scene;
+  readonly camera: THREE.OrthographicCamera;
+  readonly sunLight: THREE.DirectionalLight;
+  readonly view: CameraGoal;
+  readonly goal: CameraGoal;
+  readonly pointLights: THREE.PointLight[];
+  readonly dustMotes: THREE.Points;
+  getDustPositions: () => Float32Array;
+  getPixelRatio: () => number;
+  getGpuConfig: () => { pixelRatio: number; preserveDrawingBuffer: boolean; shadowMapSize: [number, number] };
   updateDust: (timeSec: number) => void;
   updateLights: (positions: Array<[number, number, number]>, timeSec: number) => void;
   resetView: (width: number, height: number) => void;
   stepCamera: (dt: number) => void;
   resize: (width: number, height: number, autoFitZoom?: boolean) => boolean;
+  renderFrame: (state: CanvasRenderState) => void;
   markTexturesNeedsUpdate: () => void;
+  markShadowsDirty: () => void;
+  switchToCanvas2D: () => HTMLCanvasElement | null;
+  releaseContext: () => void;
   dispose: () => void;
 }
 
 export const MAX_PIXEL_RATIO = 1.5;
 
-export function createSceneRig(container: HTMLElement): SceneRig {
-  const renderer = new THREE.WebGLRenderer({
-    antialias: true,
-    alpha: false,
-    powerPreference: 'high-performance',
-    preserveDrawingBuffer: false,
-  });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.08;
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.shadowMap.autoUpdate = false;
-  container.appendChild(renderer.domElement);
+export function createSceneRig(
+  container: HTMLElement,
+  assets: AssetBank,
+  underClusters: UnderCluster[],
+): SceneRig {
+  let backend: RenderBackend = 'canvas2d';
+  let renderer: THREE.WebGLRenderer | null = null;
+  let canvasRenderer: CanvasVoxelRenderer | null = null;
+  let activeCanvas: HTMLCanvasElement;
+
+  const configureWebGL = (r: THREE.WebGLRenderer) => {
+    r.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
+    r.outputColorSpace = THREE.SRGBColorSpace;
+    r.toneMapping = THREE.ACESFilmicToneMapping;
+    r.toneMappingExposure = 1.08;
+    r.shadowMap.enabled = true;
+    r.shadowMap.type = THREE.PCFSoftShadowMap;
+    r.shadowMap.autoUpdate = false;
+  };
+
+  renderer = tryCreateWebGLRenderer(container);
+  if (renderer) {
+    backend = 'webgl';
+    configureWebGL(renderer);
+    activeCanvas = renderer.domElement;
+  } else {
+    const fallbackCanvas = document.createElement('canvas');
+    container.appendChild(fallbackCanvas);
+    try {
+      canvasRenderer = new CanvasVoxelRenderer(assets, underClusters, fallbackCanvas);
+      canvasRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
+      backend = 'canvas2d';
+      activeCanvas = canvasRenderer.domElement;
+    } catch (err) {
+      fallbackCanvas.remove();
+      throw err;
+    }
+  }
 
   const scene = new THREE.Scene();
   const skyTex = createSkyGradientTexture();
@@ -179,6 +294,7 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     camera.zoom = view.zoom;
     camera.updateProjectionMatrix();
     camera.lookAt(view.target);
+    camera.updateMatrixWorld(true);
   };
 
   const resize = (width: number, height: number, autoFitZoom = false): boolean => {
@@ -187,8 +303,14 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     }
     const w = Math.floor(width);
     const h = Math.floor(height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
-    renderer.setSize(w, h, false);
+    const pr = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+    if (renderer) {
+      renderer.setPixelRatio(pr);
+      renderer.setSize(w, h, false);
+    } else if (canvasRenderer) {
+      canvasRenderer.setPixelRatio(pr);
+      canvasRenderer.setSize(w, h);
+    }
     camera.left = -w / 2;
     camera.right = w / 2;
     camera.top = h / 2;
@@ -207,7 +329,11 @@ export function createSceneRig(container: HTMLElement): SceneRig {
 
   const markTexturesNeedsUpdate = () => {
     skyTex.needsUpdate = true;
-    renderer.shadowMap.needsUpdate = true;
+    if (renderer) renderer.shadowMap.needsUpdate = true;
+  };
+
+  const markShadowsDirty = () => {
+    if (renderer) renderer.shadowMap.needsUpdate = true;
   };
 
   const stepCamera = (dt: number) => {
@@ -262,17 +388,96 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     }
   };
 
+  const renderFrame = (state: CanvasRenderState) => {
+    if (renderer) {
+      renderer.render(scene, camera);
+    } else if (canvasRenderer) {
+      canvasRenderer.render(camera, view.target, state);
+    }
+  };
+
+  const getPixelRatio = () => {
+    if (renderer) return renderer.getPixelRatio();
+    if (canvasRenderer) return canvasRenderer.getPixelRatio();
+    return 1;
+  };
+
+  const getGpuConfig = () => {
+    let preserveDrawingBuffer = false;
+    if (renderer) {
+      const attrs = renderer.getContext()?.getContextAttributes();
+      preserveDrawingBuffer = Boolean(attrs?.preserveDrawingBuffer);
+    }
+    return {
+      pixelRatio: getPixelRatio(),
+      preserveDrawingBuffer,
+      shadowMapSize: [sunLight.shadow.mapSize.x, sunLight.shadow.mapSize.y] as [number, number],
+    };
+  };
+
+  const switchToCanvas2D = (): HTMLCanvasElement | null => {
+    if (backend === 'canvas2d') return null;
+    try {
+      const oldCanvas = activeCanvas;
+      const oldRenderer = renderer;
+      renderer = null;
+      if (oldRenderer) {
+        try {
+          oldRenderer.dispose();
+        } catch {
+          // Ignore dispose errors on lost context
+        }
+      }
+      oldCanvas.remove();
+
+      const freshCanvas = document.createElement('canvas');
+      container.appendChild(freshCanvas);
+      const nextCanvasRenderer = new CanvasVoxelRenderer(assets, underClusters, freshCanvas);
+      nextCanvasRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO));
+      canvasRenderer = nextCanvasRenderer;
+      activeCanvas = nextCanvasRenderer.domElement;
+      backend = 'canvas2d';
+
+      const w = container.clientWidth || initW;
+      const h = container.clientHeight || initH;
+      resize(w, h, false);
+      return activeCanvas;
+    } catch {
+      return null;
+    }
+  };
+
+  const releaseContext = () => {
+    if (!renderer) return;
+    try {
+      const gl = renderer.getContext();
+      const loseExt = gl?.getExtension?.('WEBGL_lose_context');
+      loseExt?.loseContext();
+    } catch {
+      // Ignore context release failures on pagehide
+    }
+  };
+
   const dispose = () => {
     skyTex.dispose();
     moteGeo.dispose();
     moteMat.dispose();
-    renderer.dispose();
+    renderer?.dispose();
+    canvasRenderer?.dispose();
   };
 
   resize(initW, initH, true);
 
   return {
-    renderer,
+    get backend() {
+      return backend;
+    },
+    get canvas() {
+      return activeCanvas;
+    },
+    get renderer() {
+      return renderer;
+    },
     scene,
     camera,
     sunLight,
@@ -280,12 +485,19 @@ export function createSceneRig(container: HTMLElement): SceneRig {
     goal,
     pointLights,
     dustMotes,
+    getDustPositions: () => motePos,
+    getPixelRatio,
+    getGpuConfig,
     updateDust,
     updateLights,
     resetView,
     stepCamera,
     resize,
+    renderFrame,
     markTexturesNeedsUpdate,
+    markShadowsDirty,
+    switchToCanvas2D,
+    releaseContext,
     dispose,
   };
 }
